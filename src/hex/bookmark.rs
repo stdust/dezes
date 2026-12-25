@@ -100,16 +100,6 @@ pub struct BookmarksDialog {
     pub return_to_list: bool,
 }
 
-fn fixed_centered_rect(width: u16, height: u16, r: Rect) -> Rect {
-    let width = width.min(r.width);
-    let height = height.min(r.height);
-
-    let x = r.x + (r.width.saturating_sub(width)) / 2;
-    let y = r.y + (r.height.saturating_sub(height)) / 2;
-
-    Rect::new(x, y, width, height)
-}
-
 pub fn open_bookmarks_dialog(app: &mut App) {
     if !app.hex_view.bookmarks.is_empty()
         && app.hex_view.bookmark_dialog.selected_index >= app.hex_view.bookmarks.len()
@@ -184,11 +174,7 @@ fn get_preview_text(app: &App, offset: usize) -> String {
         let decoder = iced_x86::Decoder::with_ip(bitness, &slice_buf, app.get_va(offset), iced_x86::DecoderOptions::NONE);
         if let Some(instr) = decoder.into_iter().next() {
             let mut raw = String::new();
-            let mut formatter = iced_x86::IntelFormatter::new();
-            formatter.options_mut().set_first_operand_char_index(0);
-            formatter.options_mut().set_hex_prefix("0x");
-            formatter.options_mut().set_hex_suffix("");
-            formatter.options_mut().set_leading_zeroes(false);
+            let mut formatter = crate::disasm::make_formatter(false);
             formatter.format(&instr, &mut raw);
             let clean = crate::disasm::draw::clean_instruction_text(app, &instr, &raw);
             if !clean.is_empty() {
@@ -200,7 +186,7 @@ fn get_preview_text(app: &App, offset: usize) -> String {
 }
 
 pub fn draw_bookmarks_dialog(app: &mut App, frame: &mut Frame, area: Rect) {
-    let popup_area = fixed_centered_rect(96, 20, area);
+    let popup_area = crate::util::center_widget(96, 20, area);
     frame.render_widget(Clear, popup_area);
 
     let dialog_style = app.config.theme.dialog;
@@ -380,7 +366,7 @@ pub fn draw_bookmarks_dialog(app: &mut App, frame: &mut Frame, area: Rect) {
 }
 
 pub fn draw_bookmark_input_popup(app: &mut App, frame: &mut Frame, area: Rect) {
-    let popup_area = fixed_centered_rect(60, 3, area);
+    let popup_area = crate::util::center_widget(60, 3, area);
     frame.render_widget(Clear, popup_area);
 
     let dialog_style = app.config.theme.dialog;
@@ -437,7 +423,7 @@ pub fn dialog_bookmarks_events(app: &mut App, event: &Event) -> Result<bool> {
                 let popup_height = 20u16.min(app.screen.height);
                 let dialog_y = app.screen.y + (app.screen.height.saturating_sub(popup_height)) / 2;
                 let table_start_y = dialog_y + 4;
-                let visible_rows = (popup_height.saturating_sub(6)) as usize;
+                let visible_rows = (popup_height.saturating_sub(7)) as usize;
 
                 let sel = app.hex_view.bookmark_dialog.selected_index.min(total - 1);
                 let half = visible_rows / 2;
@@ -501,12 +487,13 @@ pub fn dialog_bookmarks_events(app: &mut App, event: &Event) -> Result<bool> {
         }
         KeyCode::F(2) => {
             if total > 0 {
-                open_edit_bookmark_dialog(app, app.hex_view.bookmark_dialog.selected_index);
+                let idx = app.hex_view.bookmark_dialog.selected_index.min(total - 1);
+                open_edit_bookmark_dialog(app, idx);
             }
         }
         KeyCode::Delete | KeyCode::Backspace if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             if total > 0 {
-                let idx = app.hex_view.bookmark_dialog.selected_index;
+                let idx = app.hex_view.bookmark_dialog.selected_index.min(total - 1);
                 let removed = app.hex_view.bookmarks.remove(idx);
                 let new_len = app.hex_view.bookmarks.len();
                 if app.hex_view.bookmark_dialog.selected_index >= new_len {

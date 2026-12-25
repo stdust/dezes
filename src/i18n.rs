@@ -316,6 +316,31 @@ pub enum M {
     NoteDisasmColor,
     NoteBlock,
     NoteDisasmEnc,
+
+    // Diff view
+    CompareFileTitle,
+    Compare,
+    DiffNext,
+    DiffPrev,
+    DiffSwap,
+    DiffFocus,
+    DiffTopScroll,
+    DiffBotScroll,
+    DiffSwapped,
+    DiffNoNext,
+    DiffNoPrev,
+    DiffCloseTop,
+    DiffCloseBot,
+    DiffClosedTop,
+    DiffClosedBot,
+
+    // Save File dialog & Disasm Shift hint labels
+    SaveFileTitle,
+    SaveFileHint,
+    ErrFilenameRequired,
+    CopyHex,
+    CopyPattern,
+    PrevMatch,
 }
 
 pub fn fill(template: &str, args: &[&str]) -> String {
@@ -396,6 +421,11 @@ impl M {
         M::OpAdd, M::OpSub, M::OpMul, M::OpDiv, M::OpXor, M::OpOr, M::OpAnd, M::OpNot,
         M::OpEndianSwap, M::OpShiftLeft, M::OpShiftRight, M::OpRandom, M::OpRollingXor,
         M::CalcUsage, M::CalcError, M::CopiedFromStatusBar,
+        M::DiffNext, M::DiffPrev, M::DiffSwap, M::DiffFocus, M::DiffTopScroll, M::DiffBotScroll,
+        M::DiffSwapped, M::DiffNoNext, M::DiffNoPrev,
+        M::CompareFileTitle, M::Compare, M::DiffCloseTop, M::DiffCloseBot, M::DiffClosedTop, M::DiffClosedBot,
+        M::SaveFileTitle, M::SaveFileHint, M::ErrFilenameRequired, M::CopyHex, M::CopyPattern, M::PrevMatch,
+        M::ErrNoXrefsFor, M::ErrNoTargetAddress,
     ];
 
     pub fn tr(self, lang: Lang) -> &'static str {
@@ -1195,6 +1225,56 @@ impl M {
             M::NoteDisasmColor => ["disassembly colour", "디스어셈블 색상", "反汇编颜色"],
             M::NoteBlock => ["block length radix (hex/dec)", "블록 길이 진법 (hex/dec)", "块长度进制 (hex/dec)"],
             M::NoteDisasmEnc => ["disassembly string encoding", "디스어셈블 문자열 인코딩", "反汇编字符串编码"],
+
+            M::DiffNext => ["NextDiff", "다음차이", "下处差异"],
+            M::DiffPrev => ["PrevDiff", "이전차이", "上处差异"],
+            M::DiffSwap => ["Swap", "위아래교체", "上下交换"],
+            M::DiffFocus => ["Focus", "포커스", "切换焦点"],
+            M::DiffTopScroll => ["Top", "위스크롤", "上窗滚动"],
+            M::DiffBotScroll => ["Bot", "아래스크롤", "下窗滚动"],
+            M::DiffSwapped => [
+                "Swapped top and bottom files",
+                "위/아래 파일 위치를 교체했습니다",
+                "已交换上下两个文件",
+            ],
+            M::DiffNoNext => [
+                "No next difference",
+                "다음 차이점이 없습니다",
+                "没有下一处差异",
+            ],
+            M::DiffNoPrev => [
+                "No previous difference",
+                "이전 차이점이 없습니다",
+                "没有上一处差异",
+            ],
+            M::CompareFileTitle => ["Compare With File", "비교할 파일 열기", "选择对比文件"],
+            M::Compare => ["Compare", "비교열기", "对比"],
+            M::DiffCloseTop => ["CloseTop", "위창닫기", "关上窗"],
+            M::DiffCloseBot => ["CloseBot", "아래닫기", "关下窗"],
+            M::DiffClosedTop => [
+                "Closed top pane -> {}",
+                "위 창을 닫고 '{}' 단일 보기로 전환했습니다",
+                "已关闭上方窗格 -> {}",
+            ],
+            M::DiffClosedBot => [
+                "Closed bottom pane -> {}",
+                "아래 창을 닫고 '{}' 단일 보기로 전환했습니다",
+                "已关闭下方窗格 -> {}",
+            ],
+            M::SaveFileTitle => ["Save File", "파일 저장", "保存文件"],
+            M::SaveFileHint => [
+                "Enter: save   Esc: cancel",
+                "Enter: 저장   Esc: 취소",
+                "Enter: 保存   Esc: 取消",
+            ],
+            M::ErrFilenameRequired => [
+                "Filename cannot be empty",
+                "파일 이름을 입력해 주세요",
+                "文件名不能为空",
+            ],
+            M::CopyHex => ["Copy Hex", "Hex복사", "复制Hex"],
+            M::CopyPattern => ["Pattern", "패턴복사", "复制模式"],
+            M::PrevMatch => ["Prev", "이전검색", "上个匹配"],
         }
     }
 }

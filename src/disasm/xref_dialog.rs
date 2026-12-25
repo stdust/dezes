@@ -115,18 +115,8 @@ fn visible_window(total: usize, selected: usize, visible_rows: usize) -> (usize,
     (start, end)
 }
 
-fn fixed_centered_rect(width: u16, height: u16, r: Rect) -> Rect {
-    let width = width.min(r.width);
-    let height = height.min(r.height);
-
-    let x = r.x + (r.width.saturating_sub(width)) / 2;
-    let y = r.y + (r.height.saturating_sub(height)) / 2;
-
-    Rect::new(x, y, width, height)
-}
-
 pub fn draw_xref_dialog(app: &mut App, frame: &mut Frame, area: Rect) {
-    let popup_area = fixed_centered_rect(84, 18, area);
+    let popup_area = crate::util::center_widget(84, 18, area);
 
     // Clear background
     frame.render_widget(Clear, popup_area);
@@ -160,8 +150,16 @@ pub fn draw_xref_dialog(app: &mut App, frame: &mut Frame, area: Rect) {
 
     let is_64 = app.is_64();
     let addr_col_len = if is_64 {
-        let max_len = dialog.items.iter()
-            .map(|item| if item.va >= 0x1_0000_0000 { format!("0x{:X}", item.va).len() } else { 10 })
+        let max_len = dialog
+            .items
+            .iter()
+            .map(|item| {
+                if item.va >= 0x1_0000_0000 {
+                    (64 - item.va.leading_zeros()).div_ceil(4) as usize + 2
+                } else {
+                    10
+                }
+            })
             .max()
             .unwrap_or(11);
         max_len.max(crate::i18n::M::LblAddress.tr(lang).chars().count())
@@ -169,6 +167,8 @@ pub fn draw_xref_dialog(app: &mut App, frame: &mut Frame, area: Rect) {
         10
     };
     let type_col_len = 6usize;
+    let no_digits = dialog.items.len().to_string().len().max(3);
+    let no_col_w = (no_digits + 3) as u16;
 
     let sep_style = dialog_style
         .fg(app.config.theme.dimmed.fg.unwrap_or(Color::DarkGray))
@@ -178,10 +178,10 @@ pub fn draw_xref_dialog(app: &mut App, frame: &mut Frame, area: Rect) {
     let header_cells = [
         Cell::from(vec![
             Line::from(vec![
-                Span::styled(" No. ", bold_header),
+                Span::styled(format!(" {:>width$} ", "No.", width = no_digits), bold_header),
                 Span::styled("│", sep_style),
             ]),
-            Line::from(Span::styled("─────┼", sep_style)),
+            Line::from(Span::styled(format!("{:─>width$}┼", "", width = no_digits + 2), sep_style)),
         ]),
         Cell::from(vec![
             Line::from(vec![
@@ -224,36 +224,28 @@ pub fn draw_xref_dialog(app: &mut App, frame: &mut Frame, area: Rect) {
             format!("0x{:08X}", item.va)
         };
 
-        let cells = if is_selected {
-            vec![
-                Cell::new(format!(" {:>2} │", idx + 1)).style(row_style),
-                Cell::new(format!(" {:<width$} │", item.ref_type.as_str(), width = type_col_len)).style(row_style),
-                Cell::new(format!(" {:<width$} │", va_str, width = addr_col_len)).style(row_style),
-                Cell::new(format!(" {}", item.instr_text)).style(row_style),
-            ]
-        } else {
-            vec![
-                Cell::from(Line::from(vec![
-                    Span::styled(format!(" {:>3} ", idx + 1), row_style),
-                    Span::styled("│", sep_style),
-                ])).style(row_style),
-                Cell::from(Line::from(vec![
-                    Span::styled(format!(" {:<width$} ", item.ref_type.as_str(), width = type_col_len), row_style),
-                    Span::styled("│", sep_style),
-                ])).style(row_style),
-                Cell::from(Line::from(vec![
-                    Span::styled(format!(" {:<width$} ", va_str, width = addr_col_len), row_style),
-                    Span::styled("│", sep_style),
-                ])).style(row_style),
-                Cell::new(format!(" {}", item.instr_text)).style(row_style),
-            ]
-        };
+        let sep_col_style = if is_selected { row_style } else { sep_style };
+        let cells = vec![
+            Cell::from(Line::from(vec![
+                Span::styled(format!(" {:>width$} ", idx + 1, width = no_digits), row_style),
+                Span::styled("│", sep_col_style),
+            ])).style(row_style),
+            Cell::from(Line::from(vec![
+                Span::styled(format!(" {:<width$} ", item.ref_type.as_str(), width = type_col_len), row_style),
+                Span::styled("│", sep_col_style),
+            ])).style(row_style),
+            Cell::from(Line::from(vec![
+                Span::styled(format!(" {:<width$} ", va_str, width = addr_col_len), row_style),
+                Span::styled("│", sep_col_style),
+            ])).style(row_style),
+            Cell::new(format!(" {}", item.instr_text)).style(row_style),
+        ];
 
         rows.push(Row::new(cells).style(row_style));
     }
 
     let widths = [
-        Constraint::Length(6),
+        Constraint::Length(no_col_w),
         Constraint::Length((type_col_len + 3) as u16),
         Constraint::Length((addr_col_len + 3) as u16),
         Constraint::Min(0),
@@ -361,11 +353,10 @@ pub fn dialog_xref_events(app: &mut App, event: &Event) -> Result<bool> {
                 return Ok(false);
             }
             KeyCode::Enter => {
-                if item_cnt > 0 {
-                    let sel = app.disasm_xref_dialog.selected_index;
-                    let target_offset = app.disasm_xref_dialog.items[sel].offset;
-                    let target_va = app.disasm_xref_dialog.items[sel].va;
-                    let ref_type = app.disasm_xref_dialog.items[sel].ref_type;
+                if let Some(item) = app.disasm_xref_dialog.items.get(app.disasm_xref_dialog.selected_index) {
+                    let target_offset = item.offset;
+                    let target_va = item.va;
+                    let ref_type = item.ref_type;
 
                     let is_data_pointer = matches!(ref_type, crate::disasm::xref::XrefType::Ptr | crate::disasm::xref::XrefType::Rva);
                     let view = if app.is_executable() && !is_data_pointer {

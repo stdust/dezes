@@ -4,6 +4,7 @@ pub enum AppView {
     Hex,
     Header,
     Disasm,
+    Diff,
 }
 
 // View cycling lives in `App::switch_editor_view`, which is what Tab is bound to:
@@ -58,6 +59,7 @@ pub enum UIState {
     DialogNamesRegex,
     DialogPatches,
     DialogReplacePattern,
+    DialogSaveFile,
     DialogSettings,
     DialogStrings,
     /// In-place replacement of the string selected in the F6 list.

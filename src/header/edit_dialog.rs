@@ -79,10 +79,13 @@ pub fn draw_header_edit_dialog(app: &mut App, frame: &mut Frame) {
 
     frame.render_widget(paragraph, dialog_area);
 
-    // Render Cursor
-    let cursor_x = dialog_area.x + 1 + app.goto_input.visual_cursor() as u16;
-    let cursor_y = dialog_area.y + 2;
-    frame.set_cursor_position((cursor_x.min(dialog_area.x + width - 2), cursor_y));
+    // Render Cursor clamped within rendered dialog box
+    let cursor_x = dialog_area.x.saturating_add(1).saturating_add(app.goto_input.visual_cursor() as u16);
+    let cursor_y = dialog_area.y.saturating_add(2);
+    if dialog_area.width > 2 && cursor_y < dialog_area.y.saturating_add(dialog_area.height) {
+        let max_x = dialog_area.x.saturating_add(dialog_area.width).saturating_sub(2);
+        frame.set_cursor_position((cursor_x.min(max_x), cursor_y));
+    }
 }
 
 /// The header-edit box and its selection anchor.
@@ -125,15 +128,26 @@ pub fn handle_dialog_header_edit_events(app: &mut App, event: &Event) -> Result<
                 app.state = UIState::Normal;
                 app.goto_input = tui_input::Input::default();
                 app.goto_selection_all = false;
+                app.goto_selection_anchor = None;
+            }
+            KeyCode::Char('v') | KeyCode::Char('V')
+                if app.goto_selection_all && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                app.goto_selection_all = false;
+                app.goto_selection_anchor = None;
+                app.goto_input = tui_input::Input::default();
+                crate::text_field::handle_key(app, header_edit_field, event);
             }
             // First keystroke over a fully-selected value replaces it, rather
             // than appending to the value the field was opened with.
             KeyCode::Char(c) if app.goto_selection_all && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 app.goto_selection_all = false;
+                app.goto_selection_anchor = None;
                 app.goto_input = tui_input::Input::new(c.to_string());
             }
             KeyCode::Backspace | KeyCode::Delete if app.goto_selection_all => {
                 app.goto_selection_all = false;
+                app.goto_selection_anchor = None;
                 app.goto_input = tui_input::Input::default();
             }
             KeyCode::Enter => {
@@ -171,6 +185,7 @@ pub fn handle_dialog_header_edit_events(app: &mut App, event: &Event) -> Result<
                     app.state = UIState::Normal;
                     app.goto_input = tui_input::Input::default();
                     app.goto_selection_all = false;
+                    app.goto_selection_anchor = None;
                     return Ok(());
                 }
 
@@ -197,19 +212,42 @@ pub fn handle_dialog_header_edit_events(app: &mut App, event: &Event) -> Result<
                     app.state = UIState::Normal;
                     app.goto_input = tui_input::Input::default();
                     app.goto_selection_all = false;
+                    app.goto_selection_anchor = None;
                 } else {
                     let trimmed = input_str.trim();
                     let parsed_val = if let Some(dec_str) = trimmed.strip_suffix(['t', 'T']) {
                         dec_str.trim().parse::<u64>().ok()
                     } else {
-                        let clean_str = trimmed.trim_start_matches("0x").trim_start_matches("0X");
+                        let clean_str = trimmed
+                            .strip_prefix("0x")
+                            .or_else(|| trimmed.strip_prefix("0X"))
+                            .unwrap_or(trimmed);
                         u64::from_str_radix(clean_str, 16).ok()
                     };
 
                     if let Some(val) = parsed_val {
+                        let field_bytes = size.min(8);
+                        let max_val = if field_bytes >= 8 {
+                            u64::MAX
+                        } else {
+                            (1u64 << (field_bytes * 8)) - 1
+                        };
+                        if val > max_val {
+                            let msg = format!(
+                                "Value 0x{:X} exceeds {}-byte field '{}' (max 0x{:X})",
+                                val, field_bytes, app.header_view.edit_name, max_val
+                            );
+                            App::log(app, msg.clone());
+                            app.error(msg);
+                            app.state = UIState::Normal;
+                            app.goto_input = tui_input::Input::default();
+                            app.goto_selection_all = false;
+                            app.goto_selection_anchor = None;
+                            return Ok(());
+                        }
                         // Convert value to little-endian bytes and write to changed_bytes
                         let le_bytes = val.to_le_bytes();
-                        for (i, &byte_val) in le_bytes[..size.min(8)].iter().enumerate() {
+                        for (i, &byte_val) in le_bytes[..field_bytes].iter().enumerate() {
                             crate::hex::edit::record_edit(app, offset + i, byte_val);
                         }
 

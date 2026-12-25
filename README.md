@@ -166,6 +166,9 @@ It is designed for reverse engineers and binary analysts to disassemble x86/x64 
                           (numbers are hex; add 't' for decimal, e.g.
                            'push 10' = 0x10, 'push 10t' = 10)
   Ctrl+C                 Copy selected instructions to clipboard
+  Shift+C                Copy selected instruction bytes as hex
+  Shift+P                Copy selected instructions as a compact wildcard
+                         byte pattern (opcodes kept, operands are ??)
   Ctrl+E                 Edit Data dialog
   Ctrl+R                 Cross References (Xref) search
   F6                      Strings list (addresses shown as VA here)

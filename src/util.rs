@@ -79,10 +79,14 @@ pub fn exe_dir() -> &'static std::path::Path {
 /// `(width - 9) / 4`. Both underflows of the old inline version are handled
 /// here: a terminal narrower than 9 columns, and the `- 1` when the division
 /// yields 0.
+#[allow(dead_code)]
 pub fn max_bytes_per_line(terminal_width: u16) -> usize {
     let slots = (terminal_width.saturating_sub(18) / 4) as usize;
     slots.saturating_sub(1).max(1)
 }
+
+/// Width reserved for the vertical scrollbar column (matches `draw.rs` layout).
+pub const SCROLLBAR_WIDTH: usize = 2;
 
 #[allow(dead_code)]
 pub fn max_bytes_per_line_for(terminal_width: u16, addr_width: usize, dual_enc: bool, scrollbar: bool) -> usize {
@@ -91,7 +95,7 @@ pub fn max_bytes_per_line_for(terminal_width: u16, addr_width: usize, dual_enc: 
         fixed += 1;
     }
     if scrollbar {
-        fixed += 1;
+        fixed += SCROLLBAR_WIDTH;
     }
     let per_byte = if dual_enc { 5 } else { 4 };
     let avail = (terminal_width as usize).saturating_sub(fixed);
@@ -189,10 +193,12 @@ mod tests {
         let s3 = pad_display_width("안녕하세요반갑습니다", 8);
         assert_eq!(s3.width(), 8);
         assert!(s3.contains('~'));
+        assert_eq!(pad_display_width("abc", 0), "");
     }
 }
 
 /// How often the poller thread asks the IME what mode it is in.
+#[allow(clippy::items_after_test_module)]
 #[cfg(target_os = "windows")]
 const IME_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(400);
 
@@ -219,8 +225,9 @@ pub fn get_ime_language_mode() -> &'static str {
             .name("ime-poll".to_string())
             .spawn(|| {
                 loop {
-                    let native = query_ime_language_mode() == "Han";
-                    IME_NATIVE.store(native, Ordering::Relaxed);
+                    if let Some(native) = query_ime_language_mode() {
+                        IME_NATIVE.store(native, Ordering::Relaxed);
+                    }
                     std::thread::sleep(IME_POLL_INTERVAL);
                 }
             })
@@ -235,13 +242,10 @@ pub fn get_ime_language_mode() -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
-fn query_ime_language_mode() -> &'static str {
-    #[link(name = "imm32")]
+fn query_ime_language_mode() -> Option<bool> {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetForegroundWindow() -> *mut std::ffi::c_void;
-        fn GetConsoleWindow() -> *mut std::ffi::c_void;
-        fn ImmGetDefaultIMEWnd(hWnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
         fn SendMessageTimeoutA(
             hWnd: *mut std::ffi::c_void,
             Msg: u32,
@@ -251,6 +255,14 @@ fn query_ime_language_mode() -> &'static str {
             uTimeout: u32,
             lpdwResult: *mut usize,
         ) -> isize;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmGetDefaultIMEWnd(hWnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
     }
 
     const WM_IME_CONTROL: u32 = 0x0283;
@@ -263,27 +275,21 @@ fn query_ime_language_mode() -> &'static str {
 
     unsafe {
         // Foreground window first, console window as the fallback.
-        //
-        // It was the other way round to keep a synchronous round-trip off the render
-        // thread, but a poller thread owns that call now, so there is nothing left to
-        // protect - and under Windows Terminal the console window's default IME
-        // window does not carry the conversion mode, so the indicator was stuck on
-        // `EN` however the keyboard was switched.
         let mut hwnd = GetForegroundWindow();
         if hwnd.is_null() {
             hwnd = GetConsoleWindow();
         }
         if hwnd.is_null() {
-            return "EN";
+            return None;
         }
         let def_ime = ImmGetDefaultIMEWnd(hwnd);
         if def_ime.is_null() {
-            return "EN";
+            return None;
         }
 
         // `SendMessageTimeoutA`, not `SendMessageA`: an IME that is mid-switch or a
         // window whose message loop is stuck would otherwise hold the frame for as
-        // long as it liked. On timeout the indicator simply keeps its last value.
+        // long as it liked. On timeout return `None` so the caller keeps its last value.
         let mut result: usize = 0;
         let ok = SendMessageTimeoutA(
             def_ime,
@@ -294,11 +300,11 @@ fn query_ime_language_mode() -> &'static str {
             TIMEOUT_MS,
             &mut result,
         );
-        if ok != 0 && (result & IME_CMODE_NATIVE) != 0 {
-            return "Han";
+        if ok == 0 {
+            return None;
         }
+        Some((result & IME_CMODE_NATIVE) != 0)
     }
-    "EN"
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -324,9 +330,12 @@ pub fn has_nonempty_match(re: &regex::Regex, text: &str) -> bool {
     re.find_iter(text).any(|m| !m.is_empty())
 }
 
-/// Pads or truncates 	ext so that its terminal visual display width is exactly width.
+/// Pads or truncates `text` so that its terminal visual display width is exactly `width`.
 /// Unlike byte length or char count, this properly accounts for CJK/wide characters (width 2).
 pub fn pad_display_width(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     let w = text.width();
     if w <= width {
@@ -371,4 +380,24 @@ pub fn pad_display_width_right(text: &str, width: usize) -> String {
     } else {
         pad_display_width(text, width)
     }
+}
+
+/// Ensures `path` is writable without granting world-write permissions on Unix.
+pub(crate) fn make_writable(path: &std::path::Path) -> std::io::Result<()> {
+    let metadata = std::fs::metadata(path)?;
+    let mut perms = metadata.permissions();
+    if perms.readonly() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(perms.mode() | 0o200);
+        }
+        #[cfg(not(unix))]
+        {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+        }
+        std::fs::set_permissions(path, perms)?;
+    }
+    Ok(())
 }

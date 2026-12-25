@@ -85,7 +85,7 @@ impl App {
                     self.hex_view.cursor.x = rel % bpl;
                 }
             }
-            AppView::Text | AppView::Header => {}
+            AppView::Text | AppView::Header | AppView::Diff => {}
         }
     }
 }

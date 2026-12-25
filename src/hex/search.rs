@@ -71,7 +71,8 @@ fn push_hex_pairs(s: &str, pattern: &mut Vec<HexPatternByte>, match_case: bool) 
 }
 
 pub fn hex_string_to_pattern(hex_string: &str, match_case: bool) -> Option<Vec<HexPatternByte>> {
-    let raw_tokens: Vec<&str> = hex_string.split_whitespace().collect();
+    let normalized = hex_string.replace(',', " ");
+    let raw_tokens: Vec<&str> = normalized.split_whitespace().collect();
     let mut pattern = Vec::new();
 
     // A single long token (no internal whitespace) is treated as one
@@ -310,39 +311,14 @@ pub fn goto_adjacent_match(app: &mut App, forward: bool) {
         SearchDirection::Backward
     };
 
-    let existing = app.hex_view.search.matches.clone();
-    if let Some(ofs) = apply_search_results(app, existing) {
+    if let Some(ofs) = pick_adjacent_match(app) {
         app.goto(ofs);
     }
 }
 
-/// Shared tail-end of `search` / `search_pattern`: stores the match list,
-/// picks the next match in the configured direction (honoring wraparound),
-/// and updates `match_index`. `matches` is sorted ascending (both finders
-/// build it in scan order), so the direction lookup uses `partition_point`
-/// (binary search, O(log n)) instead of a linear `find`/`rfind` scan.
-fn apply_search_results(app: &mut App, all_matches: Vec<usize>) -> Option<usize> {
-    if all_matches.is_empty() {
-        app.hex_view.search.matches.clear();
-        app.hex_view.search.match_index = None;
-        crate::beep!();
-        return None;
-    }
-
-    if matches_truncated(&all_matches) {
-        // Said out loud, because the status bar's `(n/m)` would otherwise present
-        // a capped total as if it were the whole answer.
-        crate::app::App::log(
-            app,
-            format!(
-                "Search stopped at the first {} matches - narrow the pattern to see the rest",
-                MAX_MATCHES
-            ),
-        );
-    }
-
-    app.hex_view.search.matches = all_matches;
-
+/// Picks the next/previous match from the already-stored sorted list without
+/// cloning `matches` or re-logging truncation warnings on every F3 press.
+fn pick_adjacent_match(app: &mut App) -> Option<usize> {
     let current_ofs = app.hex_view.offset;
     let wrap = app.config.search_wrap;
     let forward = app.hex_view.search.direction == SearchDirection::Forward;
@@ -374,6 +350,35 @@ fn apply_search_results(app: &mut App, all_matches: Vec<usize>) -> Option<usize>
         crate::beep!();
         None
     }
+}
+
+/// Shared tail-end of `search` / `search_pattern`: stores the match list,
+/// picks the next match in the configured direction (honoring wraparound),
+/// and updates `match_index`. `matches` is sorted ascending (both finders
+/// build it in scan order), so the direction lookup uses `partition_point`
+/// (binary search, O(log n)) instead of a linear `find`/`rfind` scan.
+fn apply_search_results(app: &mut App, all_matches: Vec<usize>) -> Option<usize> {
+    if all_matches.is_empty() {
+        app.hex_view.search.matches.clear();
+        app.hex_view.search.match_index = None;
+        crate::beep!();
+        return None;
+    }
+
+    if matches_truncated(&all_matches) {
+        // Said out loud, because the status bar's `(n/m)` would otherwise present
+        // a capped total as if it were the whole answer.
+        crate::app::App::log(
+            app,
+            format!(
+                "Search stopped at the first {} matches - narrow the pattern to see the rest",
+                MAX_MATCHES
+            ),
+        );
+    }
+
+    app.hex_view.search.matches = all_matches;
+    pick_adjacent_match(app)
 }
 
 pub fn search_pattern(app: &mut App, pattern: &[HexPatternByte]) -> Option<usize> {
@@ -587,5 +592,19 @@ mod counter_tests {
 
         let message = match_position_message(&app, 0x101);
         assert!(message.starts_with("Match (2/2)"), "got: {}", message);
+    }
+
+    #[test]
+    fn hex_string_to_pattern_supports_commas() {
+        let pat = hex_string_to_pattern("0x48, 0x89, 0x5C, 0x24", true).expect("parses");
+        assert_eq!(pat.len(), 4);
+        assert_eq!(pat[0], HexPatternByte::Exact(0x48));
+        assert_eq!(pat[1], HexPatternByte::Exact(0x89));
+        assert_eq!(pat[2], HexPatternByte::Exact(0x5C));
+        assert_eq!(pat[3], HexPatternByte::Exact(0x24));
+
+        let pat2 = hex_string_to_pattern("48,89,5c,24", true).expect("parses without spaces");
+        assert_eq!(pat2.len(), 4);
+        assert_eq!(pat2[0], HexPatternByte::Exact(0x48));
     }
 }

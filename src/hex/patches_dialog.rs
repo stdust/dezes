@@ -108,16 +108,6 @@ fn format_hex_bytes(bytes: &[u8], max_len: usize) -> String {
     }
 }
 
-fn fixed_centered_rect(width: u16, height: u16, r: Rect) -> Rect {
-    let width = width.min(r.width);
-    let height = height.min(r.height);
-
-    let x = r.x + (r.width.saturating_sub(width)) / 2;
-    let y = r.y + (r.height.saturating_sub(height)) / 2;
-
-    Rect::new(x, y, width, height)
-}
-
 pub fn open_patches_dialog(app: &mut App) {
     let items = collect_patches(app);
     let count = items.len();
@@ -133,7 +123,7 @@ pub fn open_patches_dialog(app: &mut App) {
 }
 
 pub fn draw_patches_dialog(app: &mut App, frame: &mut Frame, area: Rect) {
-    let popup_area = fixed_centered_rect(96, 20, area);
+    let popup_area = crate::util::center_widget(96, 20, area);
     frame.render_widget(Clear, popup_area);
 
     let dialog_style = app.config.theme.dialog;
@@ -378,7 +368,7 @@ pub fn dialog_patches_events(app: &mut App, event: &Event) -> Result<bool> {
                 let popup_height = 20u16.min(app.screen.height);
                 let dialog_y = app.screen.y + (app.screen.height.saturating_sub(popup_height)) / 2;
                 let table_start_y = dialog_y + 4; // border (1) + margin (1) + header (2)
-                let visible_rows = (popup_height.saturating_sub(6)) as usize;
+                let visible_rows = (popup_height.saturating_sub(7)) as usize;
 
                 let sel = app.hex_view.patches_dialog.selected_index.min(total - 1);
                 let half = visible_rows / 2;
@@ -448,10 +438,12 @@ pub fn dialog_patches_events(app: &mut App, event: &Event) -> Result<bool> {
                     app.hex_view.changed_history.retain(|&o| o < offset || o >= offset.saturating_add(size));
                     App::log(app, format!("Disabled patch at 0x{:X} ({} byte(s))", offset, size));
                 } else {
+                    let mut existing: std::collections::HashSet<usize> =
+                        app.hex_view.changed_history.iter().copied().collect();
                     for ofs in offset..offset.saturating_add(size) {
                         if let Some(b) = app.hex_view.disabled_bytes.remove(&ofs) {
                             app.hex_view.changed_bytes.insert(ofs, b);
-                            if !app.hex_view.changed_history.contains(&ofs) {
+                            if existing.insert(ofs) {
                                 app.hex_view.changed_history.push(ofs);
                             }
                         }
@@ -460,6 +452,10 @@ pub fn dialog_patches_events(app: &mut App, event: &Event) -> Result<bool> {
                 }
                 app.view_generation = app.view_generation.wrapping_add(1);
                 app.hex_view.patches_dialog.items = collect_patches(app);
+                let new_len = app.hex_view.patches_dialog.items.len();
+                if app.hex_view.patches_dialog.selected_index >= new_len {
+                    app.hex_view.patches_dialog.selected_index = new_len.saturating_sub(1);
+                }
                 app.update_file_headers();
             }
         }
@@ -472,9 +468,13 @@ pub fn dialog_patches_events(app: &mut App, event: &Event) -> Result<bool> {
                 app.hex_view.changed_history.clear();
                 App::log(app, "Disabled all patches".to_string());
             } else {
-                for (ofs, b) in app.hex_view.disabled_bytes.drain() {
+                let mut existing: std::collections::HashSet<usize> =
+                    app.hex_view.changed_history.iter().copied().collect();
+                let mut drained: Vec<(usize, u8)> = app.hex_view.disabled_bytes.drain().collect();
+                drained.sort_unstable_by_key(|&(ofs, _)| ofs);
+                for (ofs, b) in drained {
                     app.hex_view.changed_bytes.insert(ofs, b);
-                    if !app.hex_view.changed_history.contains(&ofs) {
+                    if existing.insert(ofs) {
                         app.hex_view.changed_history.push(ofs);
                     }
                 }
@@ -482,6 +482,10 @@ pub fn dialog_patches_events(app: &mut App, event: &Event) -> Result<bool> {
             }
             app.view_generation = app.view_generation.wrapping_add(1);
             app.hex_view.patches_dialog.items = collect_patches(app);
+            let new_len = app.hex_view.patches_dialog.items.len();
+            if app.hex_view.patches_dialog.selected_index >= new_len {
+                app.hex_view.patches_dialog.selected_index = new_len.saturating_sub(1);
+            }
             app.update_file_headers();
         }
         KeyCode::F(4) => {
@@ -496,11 +500,13 @@ pub fn dialog_patches_events(app: &mut App, event: &Event) -> Result<bool> {
             if let Some(item) = app.hex_view.patches_dialog.items.get(app.hex_view.patches_dialog.selected_index) {
                 let offset = item.offset;
                 let size = item.size;
-                for ofs in offset..offset.saturating_add(size) {
-                    app.hex_view.changed_bytes.remove(&ofs);
-                    app.hex_view.disabled_bytes.remove(&ofs);
+                if size > 0 {
+                    let end = offset.saturating_add(size - 1);
+                    crate::hex::edit::revert_range(app, offset, end);
+                    for ofs in offset..=end {
+                        app.hex_view.disabled_bytes.remove(&ofs);
+                    }
                 }
-                app.hex_view.changed_history.retain(|&o| o < offset || o >= offset.saturating_add(size));
                 app.view_generation = app.view_generation.wrapping_add(1);
                 app.hex_view.patches_dialog.items = collect_patches(app);
                 app.update_file_headers();
@@ -764,7 +770,7 @@ mod tests {
         open_patches_dialog(&mut app);
 
         assert_eq!(app.hex_view.patches_dialog.items.len(), 1);
-        assert_eq!(app.hex_view.patches_dialog.items[0].enabled, true);
+        assert!(app.hex_view.patches_dialog.items[0].enabled);
 
         // Press Space to toggle to Disable
         let event_space = Event::Key(KeyEvent {
@@ -777,7 +783,7 @@ mod tests {
 
         // Should be disabled now
         assert_eq!(app.hex_view.patches_dialog.items.len(), 1);
-        assert_eq!(app.hex_view.patches_dialog.items[0].enabled, false);
+        assert!(!app.hex_view.patches_dialog.items[0].enabled);
         assert!(!app.hex_view.changed_bytes.contains_key(&0x20));
         assert!(app.hex_view.disabled_bytes.contains_key(&0x20));
 
@@ -804,7 +810,7 @@ mod tests {
 
         // Press Space again to re-enable
         let _ = dialog_patches_events(&mut app, &event_space);
-        assert_eq!(app.hex_view.patches_dialog.items[0].enabled, true);
+        assert!(app.hex_view.patches_dialog.items[0].enabled);
         assert!(app.hex_view.changed_bytes.contains_key(&0x20));
         assert!(!app.hex_view.disabled_bytes.contains_key(&0x20));
 

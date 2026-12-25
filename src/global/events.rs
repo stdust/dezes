@@ -18,10 +18,12 @@ pub fn handle_global_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             // in the status bar) first - Esc is otherwise a no-op / beeps
             // when there's nothing else selected, so this doesn't fight with
             // any of the branches below.
+            let mut cleared_search = false;
             if !app.hex_view.search.matches.is_empty() {
                 app.hex_view.search.matches.clear();
                 app.hex_view.search.match_index = None;
                 app.hex_view.search.match_len = 0;
+                cleared_search = true;
             }
             if app.editor_view == AppView::Header {
                 let ret = app.prev_editor_view;
@@ -31,6 +33,7 @@ pub fn handle_global_events(app: &mut App, key: KeyEvent) -> Result<bool> {
                 } else if ret == AppView::Hex || ret == AppView::Disasm {
                     app.last_primary_view = ret;
                 }
+                app.align_page_for_view();
             } else if app.editor_view == AppView::Text {
                 if app.text_view.selection_anchor.is_some() {
                     app.text_view.selection_anchor = None;
@@ -43,12 +46,15 @@ pub fn handle_global_events(app: &mut App, key: KeyEvent) -> Result<bool> {
                     app.editor_view = target;
                     app.last_primary_view = target;
                     app.prev_editor_view = target;
+                    app.align_page_for_view();
                 }
             } else if app.editor_view == AppView::Disasm && app.disasm_selection_anchor.is_some() {
                 app.disasm_selection_anchor = None;
-            } else {
+            } else if !cleared_search {
                 beep!();
+                return Ok(false);
             }
+            return Ok(true);
         }
         // Alt+F1: Drive selection popup
         KeyCode::F(1) if key.modifiers.contains(KeyModifiers::ALT) => {
@@ -80,12 +86,24 @@ pub fn handle_global_events(app: &mut App, key: KeyEvent) -> Result<bool> {
                 app.dialog_renderer = Some(dialog_confirm_reload_draw);
             }
         }
+        // Ctrl+F9: Open Compare File dialog (compare currently loaded file with another)
+        KeyCode::F(9) if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.open_compare_file_dialog();
+        }
         // F9 or Ctrl+O: Open File Dialog
         KeyCode::F(9) => {
             app.open_file_dialog();
         }
         KeyCode::Char('o') | KeyCode::Char('O') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.open_file_dialog();
+        }
+        // Ctrl+S: Save / Save As dialog
+        KeyCode::Char('s') | KeyCode::Char('S')
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            global::save::open_save_dialog(app);
+            return Ok(true);
         }
         // F10: About / program info.
         KeyCode::F(10) => {
@@ -348,7 +366,7 @@ pub fn handle_global_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             crate::hex::comment::open_comment_dialog(app);
         }
         // log window
-        KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::ALT) => {
+        KeyCode::Char('l') | KeyCode::Char('L') if key.modifiers.contains(KeyModifiers::ALT) => {
             global::log::open_log_dialog(app);
         }
 
@@ -380,7 +398,7 @@ pub fn handle_global_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             app.hex_view.modify_dialog.reset();
         }
         // Ctrl + H: Wildcard Hex Pattern Replace
-        KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('h') | KeyCode::Char('H') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.state = UIState::DialogReplacePattern;
             app.hex_view.replace_dialog = crate::hex::replace_dialog::ReplaceDialog::new();
         }
@@ -408,13 +426,20 @@ pub fn handle_global_events(app: &mut App, key: KeyEvent) -> Result<bool> {
         KeyCode::Char('b') | KeyCode::Char('B') if key.modifiers.contains(KeyModifiers::ALT) => {
             crate::hex::bookmark::open_bookmarks_dialog(app);
         }
+        // F6: Strings list (advertised by hint bar in Text/Header views too)
+        KeyCode::F(6)
+            if !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                && matches!(app.editor_view, AppView::Text | AppView::Header) =>
+        {
+            crate::commands::Commands::strings(app);
+        }
         // Ctrl + D: Quick add bookmark at current cursor offset
         KeyCode::Char('d') | KeyCode::Char('D') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             crate::hex::bookmark::open_add_bookmark_dialog(app, app.hex_view.offset);
         }
-        _ => {}
+        _ => return Ok(false),
     }
-    Ok(false)
+    Ok(true)
 }
 
 pub fn dialog_confirm_reload_draw(app: &mut App, frame: &mut Frame) {

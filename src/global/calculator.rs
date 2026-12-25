@@ -88,7 +88,16 @@ fn convert_literal(token: &str, ctx: &HashMapContext) -> Option<String> {
         return None;
     }
 
-    u64::from_str_radix(hex, 16).ok().map(|v| (v as i64).to_string())
+    u64::from_str_radix(hex, 16).ok().map(|v| {
+        let signed = v as i64;
+        if signed == i64::MIN {
+            "(0 - 9223372036854775807 - 1)".to_string()
+        } else if signed < 0 {
+            format!("({})", signed)
+        } else {
+            signed.to_string()
+        }
+    })
 }
 
 /// `50332113` -> `50,332,113`.
@@ -173,6 +182,7 @@ impl Calculator {
         };
 
         self.history_index = Some(new_index);
+        self.anchor = None;
         let val = self.history[new_index].clone();
         let cur = val.chars().count();
         self.input = Input::new(val).with_cursor(cur);
@@ -188,12 +198,14 @@ impl Calculator {
             None => {}
             Some(i) if i + 1 >= len => {
                 self.history_index = None;
+                self.anchor = None;
                 let cur = self.draft.chars().count();
                 self.input = Input::new(std::mem::take(&mut self.draft)).with_cursor(cur);
             }
             Some(i) => {
                 let new_index = i + 1;
                 self.history_index = Some(new_index);
+                self.anchor = None;
                 let val = self.history[new_index].clone();
                 let cur = val.chars().count();
                 self.input = Input::new(val).with_cursor(cur);
@@ -436,6 +448,7 @@ pub fn dialog_calculator_events(app: &mut App, event: &Event) -> Result<bool> {
                 if key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
                 app.calculator.input = Input::default();
+                app.calculator.anchor = None;
                 app.calculator.result = 0;
                 app.calculator.history_index = None;
             }
@@ -744,5 +757,15 @@ mod tests {
             "cldeafb",
             "hex digits must be typeable; clearing is Ctrl+L, not a bare letter"
         );
+    }
+
+    #[test]
+    fn high_bit_u64_literals_evaluate_without_error() {
+        let mut app = crate::app::App::new();
+        assert_eq!(
+            evaluate_expression(&mut app, "0x8000000000000000"),
+            Ok(i64::MIN)
+        );
+        assert_eq!(evaluate_expression(&mut app, "1 - 0xFFFFFFFFFFFFFFFF"), Ok(2));
     }
 }

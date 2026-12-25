@@ -142,6 +142,10 @@ pub struct HexView {
     /// has to map through it.
     #[serde(skip)]
     pub strings_filtered: Vec<usize>,
+    /// Cached result of `matches_the_empty_string` for the current strings filter
+    /// so `dialog_strings_draw` does not recompile the regex every frame.
+    #[serde(skip)]
+    pub strings_regex_empty_warning: bool,
     /// Multi-row selection anchor for the strings dialog list, or `None`.
     #[serde(skip)]
     pub strings_selection_anchor: Option<usize>,
@@ -200,6 +204,7 @@ impl HexView {
         // `load_file` clears `App::strings`, so these indices would point into a
         // list that no longer exists.
         self.strings_filtered.clear();
+        self.strings_regex_empty_warning = false;
         self.strings_selection_anchor = None;
     }
 

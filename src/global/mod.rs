@@ -6,6 +6,7 @@ pub mod goto;
 pub mod log;
 pub mod matrix;
 pub mod hint_bar;
+pub mod save;
 pub mod settings;
 pub mod status_bar;
 pub mod view;

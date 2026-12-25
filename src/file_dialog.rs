@@ -15,6 +15,7 @@ use std::{
 use crate::{app::App, editor::UIState, util::center_widget};
 
 #[cfg(windows)]
+#[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetVolumeInformationW(
         lpRootPathName: *const u16,
@@ -70,12 +71,20 @@ pub struct FileDialogItem {
     pub path: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FileDialogMode {
+    #[default]
+    Open,
+    Compare,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FileDialogState {
     pub current_dir: PathBuf,
     pub items: Vec<FileDialogItem>,
     pub selected_index: usize,
     pub scroll_offset: usize,
+    pub mode: FileDialogMode,
 }
 
 #[derive(Clone, Debug)]
@@ -93,12 +102,17 @@ pub struct DriveSelectState {
 
 impl FileDialogState {
     pub fn new<P: AsRef<Path>>(dir: P) -> Self {
+        Self::new_with_mode(dir, FileDialogMode::Open)
+    }
+
+    pub fn new_with_mode<P: AsRef<Path>>(dir: P, mode: FileDialogMode) -> Self {
         let canonical_dir = dir.as_ref().canonicalize().unwrap_or_else(|_| dir.as_ref().to_path_buf());
         let mut state = FileDialogState {
             current_dir: canonical_dir,
             items: Vec::new(),
             selected_index: 0,
             scroll_offset: 0,
+            mode,
         };
         state.refresh();
         state
@@ -254,6 +268,20 @@ fn derive_dialog_bg(base_color: Color) -> Color {
     }
 }
 
+/// Strips Windows verbatim prefixes without corrupting `\\?\UNC\server\share`
+/// network paths or long paths exceeding MAX_PATH.
+pub(crate) fn clean_windows_verbatim_path(path_str: &str) -> String {
+    if let Some(unc) = path_str.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", unc)
+    } else if let Some(stripped) = path_str.strip_prefix(r"\\?\")
+        && stripped.len() < 260
+    {
+        stripped.to_string()
+    } else {
+        path_str.to_string()
+    }
+}
+
 pub fn draw_file_dialog(app: &mut App, frame: &mut Frame) {
     let theme = &app.config.theme;
     let base_bg = theme.dialog.bg.unwrap_or_else(|| {
@@ -269,12 +297,12 @@ pub fn draw_file_dialog(app: &mut App, frame: &mut Frame) {
     frame.render_widget(Clear, dialog_area);
 
     let cur_dir_str = app.file_dialog.current_dir.to_string_lossy();
-    let clean_dir_str = cur_dir_str.strip_prefix(r"\\?\").unwrap_or(&cur_dir_str);
-    let title = format!(
-        " {}: {} ",
-        crate::i18n::M::OpenFileTitle.tr(app.config.lang),
-        clean_dir_str
-    );
+    let clean_dir_str = clean_windows_verbatim_path(&cur_dir_str);
+    let title_label = match app.file_dialog.mode {
+        FileDialogMode::Open => crate::i18n::M::OpenFileTitle.tr(app.config.lang),
+        FileDialogMode::Compare => crate::i18n::M::CompareFileTitle.tr(app.config.lang),
+    };
+    let title = format!(" {}: {} ", title_label, clean_dir_str);
 
     let block = Block::bordered()
         .title(title)
@@ -424,7 +452,8 @@ pub fn dialog_file_events(app: &mut App, event: &Event) -> Result<bool> {
             || key.code == KeyCode::Backspace
         {
             if let Some(parent) = app.file_dialog.current_dir.parent().map(|p| p.to_path_buf()) {
-                app.file_dialog = FileDialogState::new(parent);
+                let mode = app.file_dialog.mode;
+                app.file_dialog = FileDialogState::new_with_mode(parent, mode);
             }
             return Ok(false);
         }
@@ -469,28 +498,44 @@ pub fn dialog_file_events(app: &mut App, event: &Event) -> Result<bool> {
             }
             KeyCode::Enter => {
                 if let Some(item) = app.file_dialog.items.get(app.file_dialog.selected_index).cloned() {
+                    let mode = app.file_dialog.mode;
                     if item.is_dir {
                         let new_dir = item.path;
-                        app.file_dialog = FileDialogState::new(new_dir);
+                        app.file_dialog = FileDialogState::new_with_mode(new_dir, mode);
                     } else {
                         let path_str = item.path.to_string_lossy().to_string();
-                        let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
-                        match app.load_file(clean_path, 0, false) {
+                        let clean_path = clean_windows_verbatim_path(&path_str);
+                        let res = match mode {
+                            FileDialogMode::Open => app.load_file(&clean_path, 0, false),
+                            FileDialogMode::Compare => app.open_compare_with_file(&clean_path),
+                        };
+                        match res {
                             Ok(_) => {
                                 app.state = UIState::Normal;
                                 app.dialog_renderer = None;
-                                App::log(app, format!("Opened file '{}'", item.name));
+                                match mode {
+                                    FileDialogMode::Open => {
+                                        App::log(app, format!("Opened file '{}'", item.name));
+                                    }
+                                    FileDialogMode::Compare => {
+                                        App::log(app, format!("Comparing with '{}'", item.name));
+                                    }
+                                }
                             }
                             Err(e) => {
                                 let err_msg = format!("Error opening '{}': {}", item.name, e);
                                 app.last_error = crate::app::Dz6Error { message: err_msg.clone() };
+                                app.error(err_msg.clone());
                                 App::log(app, err_msg);
                             }
                         }
                     }
                 }
             }
-            KeyCode::Char(c) if c.is_alphanumeric() => {
+            KeyCode::Char(c)
+                if c.is_alphanumeric()
+                    && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 let lower_c = c.to_ascii_lowercase();
                 if let Some(idx) = app.file_dialog.items.iter().position(|item| {
                     item.name.to_ascii_lowercase().starts_with(lower_c)
@@ -529,7 +574,10 @@ pub fn dialog_drive_events(app: &mut App, key: KeyEvent) -> Result<bool> {
         KeyCode::Enter => {
             confirm_drive_selection(app);
         }
-        KeyCode::Char(c) if c.is_alphanumeric() => {
+        KeyCode::Char(c)
+            if c.is_alphanumeric()
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
             let upper_c = c.to_ascii_uppercase();
             if let Some(idx) = app.drive_dialog.drives.iter().position(|d| d.letter.to_ascii_uppercase() == upper_c) {
                 app.drive_dialog.selected_index = idx;
@@ -543,10 +591,28 @@ pub fn dialog_drive_events(app: &mut App, key: KeyEvent) -> Result<bool> {
 
 fn confirm_drive_selection(app: &mut App) {
     if let Some(drive) = app.drive_dialog.drives.get(app.drive_dialog.selected_index).cloned() {
-        app.file_dialog = FileDialogState::new(&drive.path);
+        let mode = app.file_dialog.mode;
+        app.file_dialog = FileDialogState::new_with_mode(&drive.path, mode);
         app.state = UIState::DialogFileDialog;
         app.dialog_renderer = Some(draw_file_dialog);
         app.dialog_2nd_renderer = None;
         App::log(app, format!("Switched drive to {}", drive.path.display()));
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::clean_windows_verbatim_path;
+
+    #[test]
+    fn unc_verbatim_path_is_preserved() {
+        assert_eq!(
+            clean_windows_verbatim_path(r"\\?\UNC\server\share\file.bin"),
+            r"\\server\share\file.bin"
+        );
+        assert_eq!(
+            clean_windows_verbatim_path(r"\\?\C:\temp\file.bin"),
+            r"C:\temp\file.bin"
+        );
     }
 }

@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
+use iced_x86::{Decoder, DecoderOptions, Formatter};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -176,8 +176,8 @@ pub fn ensure_ds_segment(text: &str) -> String {
         if c == '[' {
             let has_seg = seen >= 3
                 && prev[2] == ':'
-                && prev[1] == 's'
-                && matches!(prev[0], 'd' | 'f' | 'g' | 's' | 'c' | 'e');
+                && prev[1].eq_ignore_ascii_case(&'s')
+                && matches!(prev[0].to_ascii_lowercase(), 'd' | 'f' | 'g' | 's' | 'c' | 'e');
 
             if has_seg {
                 result.push('[');
@@ -192,6 +192,46 @@ pub fn ensure_ds_segment(text: &str) -> String {
     result
 }
 
+/// Replaces exact hex-literal tokens in `text` using a single scan so shorter
+/// values never collide with longer prefixes or double-rebase another operand.
+fn replace_hex_tokens(text: &str, replacements: &[(u64, u64)]) -> String {
+    if replacements.is_empty() {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 8);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'0' && i + 1 < len && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            let prev_is_word = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let digits_start = i + 2;
+            let mut j = digits_start;
+            while j < len && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if !prev_is_word
+                && j > digits_start
+                && let Ok(parsed) = u64::from_str_radix(&text[digits_start..j], 16)
+                && let Some(&(_, new_val)) = replacements.iter().find(|&&(old, _)| old == parsed)
+            {
+                let _ = write!(out, "0x{:X}", new_val);
+                i = j;
+                continue;
+            }
+            out.push_str(&text[i..j]);
+            i = j;
+        } else if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Rebases in-image immediate and memory displacement operands when an image base override is active.
 pub fn rebase_instruction_text(app: &App, instr: &iced_x86::Instruction, text: &str) -> String {
     let delta = app.rebase_delta();
@@ -199,7 +239,7 @@ pub fn rebase_instruction_text(app: &App, instr: &iced_x86::Instruction, text: &
         return text.to_string();
     }
 
-    let mut result = text.to_string();
+    let mut replacements: Vec<(u64, u64)> = Vec::new();
 
     for op in 0..instr.op_count() {
         match instr.op_kind(op) {
@@ -208,22 +248,16 @@ pub fn rebase_instruction_text(app: &App, instr: &iced_x86::Instruction, text: &
             | iced_x86::OpKind::Immediate32to64 => {
                 let imm = instr.immediate(op);
                 let rebased = app.rebase_va(imm);
-                if rebased != imm {
-                    let old_upper = format!("0x{:X}", imm);
-                    let old_lower = format!("0x{:x}", imm);
-                    let new_upper = format!("0x{:X}", rebased);
-                    result = result.replace(&old_upper, &new_upper).replace(&old_lower, &new_upper);
+                if rebased != imm && !replacements.iter().any(|&(o, _)| o == imm) {
+                    replacements.push((imm, rebased));
                 }
             }
-            iced_x86::OpKind::Memory => {
+            iced_x86::OpKind::Memory if !instr.is_ip_rel_memory_operand() => {
                 let disp = instr.memory_displacement64();
                 if disp != 0 {
                     let rebased = app.rebase_va(disp);
-                    if rebased != disp {
-                        let old_upper = format!("0x{:X}", disp);
-                        let old_lower = format!("0x{:x}", disp);
-                        let new_upper = format!("0x{:X}", rebased);
-                        result = result.replace(&old_upper, &new_upper).replace(&old_lower, &new_upper);
+                    if rebased != disp && !replacements.iter().any(|&(o, _)| o == disp) {
+                        replacements.push((disp, rebased));
                     }
                 }
             }
@@ -231,7 +265,7 @@ pub fn rebase_instruction_text(app: &App, instr: &iced_x86::Instruction, text: &
         }
     }
 
-    result
+    replace_hex_tokens(text, &replacements)
 }
 
 /// Formats the instruction text identically to how it is displayed on screen,
@@ -240,7 +274,11 @@ pub fn rebase_instruction_text(app: &App, instr: &iced_x86::Instruction, text: &
 pub fn clean_instruction_text(app: &App, instr: &iced_x86::Instruction, raw_text: &str) -> String {
     let trimmed = trim_hex_leading_zeros(raw_text);
     let rebased = rebase_instruction_text(app, instr, &trimmed);
-    let ds_text = ensure_ds_segment(&rebased);
+    let ds_text = if instr.mnemonic() == iced_x86::Mnemonic::Lea {
+        rebased
+    } else {
+        ensure_ds_segment(&rebased)
+    };
     let import_text = apply_import_symbol(app, instr, &ds_text);
     let cleaned = import_text
         .replace(" short ", " ")
@@ -291,7 +329,7 @@ fn string_comment_from_text(app: &App, text: &str) -> Option<String> {
                 .strip_prefix("0x")
                 .or_else(|| word.strip_prefix("0X"))
                 .unwrap_or(word);
-            if !has_hex_prefix && !word.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+            if !has_hex_prefix && !word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 continue;
             }
             // Five digits is the shortest plausible address; shorter values are
@@ -380,6 +418,7 @@ fn format_x64dbg_line(text: &str, is_modified: bool, is_selected: bool, main_sty
     let branch_target_fg = dt.branch_target_fg;
 
     let mut in_mem_operand = false;
+    let mut in_import = false;
 
     for (i, tok) in tokens.iter().enumerate() {
         if i > 0 {
@@ -444,7 +483,11 @@ fn format_x64dbg_line(text: &str, is_modified: bool, is_selected: bool, main_sty
 
         // Check if token starts memory operand mode (e.g. dword, qword, word, byte, ptr, ds:[...)
         if !in_mem_operand
-            && (lower_tok.contains("dword") || lower_tok.contains("qword") || lower_tok.contains("word") || lower_tok.contains("byte") || lower_tok.contains("ptr") || lower_tok.contains('['))
+            && !in_import
+            && (matches!(
+                lower_tok.as_str(),
+                "byte" | "word" | "dword" | "qword" | "fword" | "tbyte" | "oword" | "xmmword" | "ymmword" | "zmmword" | "ptr"
+            ) || tok.contains('['))
         {
             in_mem_operand = true;
         }
@@ -502,7 +545,6 @@ fn format_x64dbg_line(text: &str, is_modified: bool, is_selected: bool, main_sty
 
         let chars: Vec<char> = tok.chars().collect();
         let mut word_buf = String::new();
-        let mut in_import = false;
         let mut prev_was_segment = false;
 
         for (ci, &c) in chars.iter().enumerate() {
@@ -879,6 +921,10 @@ static PDATA_CACHE: Mutex<Option<PdataCache>> = Mutex::new(None);
 
 pub fn parse_pe_pdata_functions(app: &App) -> Option<Vec<(u64, u64)>> {
     let pe = app.header_view.pe.as_ref()?;
+    // Exception Table entries are 12-byte x64 RUNTIME_FUNCTION records only on AMD64.
+    if pe.coff_header.machine != goblin::pe::header::COFF_MACHINE_X86_64 {
+        return None;
+    }
     let opt = pe.optional_header.as_ref()?;
     let data_dirs = &opt.data_directories.data_directories;
     // Exception Table is index 3
@@ -895,10 +941,10 @@ pub fn parse_pe_pdata_functions(app: &App) -> Option<Vec<(u64, u64)>> {
     for s in &pe.sections {
         let sec_va = s.virtual_address as usize;
         let sec_sz = (s.virtual_size as usize).max(s.size_of_raw_data as usize);
-        if rva >= sec_va && rva < sec_va + sec_sz {
+        if rva >= sec_va && sec_va.checked_add(sec_sz).is_some_and(|e| rva < e) {
             let offset_in_sec = rva - sec_va;
             if offset_in_sec < s.size_of_raw_data as usize {
-                file_offset = Some(s.pointer_to_raw_data as usize + offset_in_sec);
+                file_offset = (s.pointer_to_raw_data as usize).checked_add(offset_in_sec);
                 break;
             }
         }
@@ -935,13 +981,13 @@ pub fn parse_pe_pdata_functions(app: &App) -> Option<Vec<(u64, u64)>> {
 fn get_cached_pdata_functions(app: &App) -> Option<Arc<Vec<(u64, u64)>>> {
     if let Ok(mut guard) = PDATA_CACHE.lock() {
         if let Some(cached) = guard.as_ref()
-            && cached.generation == app.view_generation
+            && cached.generation == app.file_generation
         {
             return cached.functions.clone();
         }
         let funcs = parse_pe_pdata_functions(app).map(Arc::new);
         *guard = Some(PdataCache {
-            generation: app.view_generation,
+            generation: app.file_generation,
             functions: funcs.clone(),
         });
         funcs
@@ -951,8 +997,8 @@ fn get_cached_pdata_functions(app: &App) -> Option<Arc<Vec<(u64, u64)>>> {
 }
 
 struct CallTargetsCache {
+    generation: u64,
     file_size: usize,
-    changed_bytes_len: usize,
     image_base: u64,
     bitness: u32,
     targets: Arc<HashSet<u64>>,
@@ -990,27 +1036,29 @@ pub fn collect_call_targets(app: &App) -> HashSet<u64> {
             for instr in &mut decoder {
                 if instr.flow_control() == iced_x86::FlowControl::Call {
                     let tgt = instr.near_branch_target();
-                    if tgt > 0 && !is_import_thunk_at_va(app, tgt) {
+                    if tgt > 0 {
                         targets.insert(tgt);
                     }
                 }
             }
         }
 
+        targets.retain(|&tgt| !is_import_thunk_at_va(app, tgt));
+
         targets
     })
 }
 
 pub fn get_cached_call_targets(app: &App) -> Arc<HashSet<u64>> {
+    let generation = app.file_generation;
     let file_size = app.file_info.buffer_len();
-    let changed_bytes_len = app.hex_view.changed_bytes.len();
     let image_base = app.get_image_base();
     let bitness = app.bitness();
 
     if let Ok(mut guard) = CALL_TARGETS_CACHE.lock() {
         if let Some(cached) = guard.as_ref()
+            && cached.generation == generation
             && cached.file_size == file_size
-            && cached.changed_bytes_len == changed_bytes_len
             && cached.image_base == image_base
             && cached.bitness == bitness
         {
@@ -1018,8 +1066,8 @@ pub fn get_cached_call_targets(app: &App) -> Arc<HashSet<u64>> {
         }
         let targets = Arc::new(collect_call_targets(app));
         *guard = Some(CallTargetsCache {
+            generation,
             file_size,
-            changed_bytes_len,
             image_base,
             bitness,
             targets: Arc::clone(&targets),
@@ -1173,6 +1221,9 @@ pub fn draw_disasm_view(app: &mut App, frame: &mut Frame, area: Rect) {
         return;
     }
 
+    // Clamp cursor offset to live mapped buffer so auto-scroll cannot slice past EOF.
+    let current_cursor_offset = current_cursor_offset.min(filesize - 1);
+
     // Cursor above the page: scroll up to it, starting the page on the boundary
     // of the instruction the cursor is inside.
     //
@@ -1232,10 +1283,19 @@ pub fn draw_disasm_view(app: &mut App, frame: &mut Frame, area: Rect) {
                 current_cursor_offset.saturating_sub(max_walk_distance)
             } else {
                 page_start
-            };
+            }
+            .min(filesize);
 
-            let walk_end = (current_cursor_offset + MAX_INSTR_BYTES).min(filesize);
-            let walk_bytes = &buffer[walk_start..walk_end.max(walk_start)];
+            let walk_end = current_cursor_offset.saturating_add(MAX_INSTR_BYTES).min(filesize);
+            let walk_bytes_vec: Vec<u8>;
+            let walk_bytes = if (walk_start..walk_end).any(|ofs| app.hex_view.changed_bytes.contains_key(&ofs)) {
+                let mut b = vec![0u8; walk_end.max(walk_start).saturating_sub(walk_start)];
+                app.read_effective_slice(walk_start, &mut b);
+                walk_bytes_vec = b;
+                &walk_bytes_vec[..]
+            } else {
+                &buffer[walk_start..walk_end.max(walk_start)]
+            };
             let mut walker = Decoder::with_ip(
                 bitness,
                 walk_bytes,
@@ -1296,12 +1356,7 @@ pub fn draw_disasm_view(app: &mut App, frame: &mut Frame, area: Rect) {
     };
 
     let decoder = Decoder::with_ip(bitness, code_bytes_ref, ip, DecoderOptions::NONE);
-    let mut formatter = IntelFormatter::new();
-    formatter.options_mut().set_first_operand_char_index(0);
-    formatter.options_mut().set_hex_prefix("0x");
-    formatter.options_mut().set_hex_suffix("");
-    formatter.options_mut().set_leading_zeroes(false);
-    formatter.options_mut().set_memory_size_options(iced_x86::MemorySizeOptions::Always);
+    let mut formatter = crate::disasm::make_formatter(true);
 
     let mut raw_text = String::new();
     let mut current_offset = page_start;
@@ -1310,6 +1365,8 @@ pub fn draw_disasm_view(app: &mut App, frame: &mut Frame, area: Rect) {
     let mut instr_metas: Vec<DecodedInstrMeta> = Vec::new();
     let mut decoded_instrs: Vec<(iced_x86::Instruction, usize)> = Vec::new();
 
+    let cur_va_col_w = va_col_width(app);
+    let va_digits = (cur_va_col_w as usize).saturating_sub(2).max(if is_64_bit { 9 } else { 8 });
     for instr in decoder {
         if addr_rows.len() >= height {
             break;
@@ -1342,10 +1399,8 @@ pub fn draw_disasm_view(app: &mut App, frame: &mut Frame, area: Rect) {
             let _ = write!(hex_bytes_str, "{:02X}", b);
         }
 
-        let va_col_width = va_col_width(app);
-        let digits = (va_col_width as usize).saturating_sub(2).max(if is_64_bit { 9 } else { 8 });
-        let formatted_va = format!("{:0width$X}", va, width = digits);
-        let va_str = format!("{:^width$}", formatted_va, width = va_col_width as usize);
+        let formatted_va = format!("{:0width$X}", va, width = va_digits);
+        let va_str = format!("{:^width$}", formatted_va, width = cur_va_col_w as usize);
 
         let (sel_start, sel_end) = if let Some(anchor) = app.disasm_selection_anchor {
             (anchor.min(current_cursor_offset), anchor.max(current_cursor_offset))
@@ -2041,10 +2096,10 @@ mod disasm_cache_tests {
 
         let as_64 = render(&mut app, 100, 20);
         // Force the 32-bit path by dropping the optional header's magic.
-        if let Some(pe) = app.header_view.pe.as_mut() {
-            if let Some(opt) = pe.optional_header.as_mut() {
-                opt.standard_fields.magic = goblin::pe::optional_header::MAGIC_32;
-            }
+        if let Some(pe) = app.header_view.pe.as_mut()
+            && let Some(opt) = pe.optional_header.as_mut()
+        {
+            opt.standard_fields.magic = goblin::pe::optional_header::MAGIC_32;
         }
         let as_32 = render(&mut app, 100, 20);
         assert_ne!(as_64, as_32, "32- and 64-bit renders must not share a cache entry");
@@ -2612,11 +2667,11 @@ mod page_fixup_tests {
         }
 
         // Set up 32-bit PE image base at 0x400000 with image size 0x80000
-        if let Some(pe) = app.header_view.pe.as_mut() {
-            if let Some(opt) = pe.optional_header.as_mut() {
-                opt.windows_fields.image_base = 0x400000;
-                opt.windows_fields.size_of_image = 0x80000;
-            }
+        if let Some(pe) = app.header_view.pe.as_mut()
+            && let Some(opt) = pe.optional_header.as_mut()
+        {
+            opt.windows_fields.image_base = 0x400000;
+            opt.windows_fields.size_of_image = 0x80000;
         }
 
         assert_eq!(app.header_image_base(), 0x400000);
@@ -2631,11 +2686,7 @@ mod page_fixup_tests {
         let instr = decoder.decode();
 
         let mut raw_text = String::new();
-        let mut formatter = IntelFormatter::new();
-        formatter.options_mut().set_first_operand_char_index(0);
-        formatter.options_mut().set_hex_prefix("0x");
-        formatter.options_mut().set_hex_suffix("");
-        formatter.options_mut().set_leading_zeroes(false);
+        let mut formatter = crate::disasm::make_formatter(false);
         formatter.format(&instr, &mut raw_text);
 
         let clean = clean_instruction_text(&app, &instr, &raw_text);
@@ -2665,7 +2716,7 @@ mod page_fixup_tests {
         // 0x03: 90    (nop)
         // 0x04: C3    (ret)
         let code = [0xEB, 0x02, 0x90, 0x90, 0xC3];
-        std::fs::write(&path, &code).expect("write");
+        std::fs::write(&path, code).expect("write");
 
         let mut app = App::new();
         app.config.database = false;
@@ -2700,7 +2751,7 @@ mod page_fixup_tests {
         // 0x00: 90    (nop)
         // 0x01: EB FD (jmp -3 to 0x00)
         let code = [0x90, 0xEB, 0xFD];
-        std::fs::write(&path, &code).expect("write");
+        std::fs::write(&path, code).expect("write");
 
         let mut app = App::new();
         app.config.database = false;
@@ -2736,7 +2787,7 @@ mod page_fixup_tests {
         // 0x09: 90             (nop)
         // 0x0A: C3             (ret)
         let code = [0xE8, 0x05, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3];
-        std::fs::write(&path, &code).expect("write");
+        std::fs::write(&path, code).expect("write");
 
         let mut app = App::new();
         app.config.database = false;
@@ -2768,7 +2819,7 @@ mod page_fixup_tests {
         // 0x03: 90    (nop)
         // 0x04: 90    (nop)
         let code = [0xEB, 0x7F, 0x90, 0x90, 0x90];
-        std::fs::write(&path, &code).expect("write");
+        std::fs::write(&path, code).expect("write");
 
         let mut app = App::new();
         app.config.database = false;
@@ -2808,7 +2859,7 @@ mod page_fixup_tests {
         // 0x04: C3       (ret) - End -> └
         // 0x05: CC       (int3) - Padding -> ' '
         let code = [0x55, 0x89, 0xE5, 0x5D, 0xC3, 0xCC];
-        std::fs::write(&path, &code).expect("write");
+        std::fs::write(&path, code).expect("write");
 
         let mut app = App::new();
         app.config.database = false;
@@ -2845,7 +2896,7 @@ mod page_fixup_tests {
         // 0x0A: 89 C8          (mov eax, ecx) - End (followed by int3 padding) -> └
         // 0x0C: CC             (int3)         - Padding -> ' '
         let code = [0x55, 0x74, 0x01, 0xC3, 0xB9, 0x07, 0x00, 0x00, 0x00, 0x90, 0x89, 0xC8, 0xCC];
-        std::fs::write(&path, &code).expect("write");
+        std::fs::write(&path, code).expect("write");
 
         let mut app = App::new();
         app.config.database = false;
@@ -2892,7 +2943,7 @@ mod page_fixup_tests {
             0x90,
             0xC3,
         ];
-        std::fs::write(&path, &code).expect("write");
+        std::fs::write(&path, code).expect("write");
 
         let mut app = App::new();
         app.config.database = false;
@@ -2969,7 +3020,7 @@ mod page_fixup_tests {
             0x55,
             0xC3,
         ];
-        std::fs::write(&path, &code).expect("write");
+        std::fs::write(&path, code).expect("write");
 
         let mut app = App::new();
         app.config.database = false;
@@ -3019,7 +3070,7 @@ mod page_fixup_tests {
             0x90, 0x90, 0x90, 0x90,
             0xFF, 0x25, 0x00, 0x30, 0x40, 0x00,
         ];
-        std::fs::write(&path, &code).expect("write");
+        std::fs::write(&path, code).expect("write");
 
         let mut app = App::new();
         app.config.database = false;

@@ -68,6 +68,7 @@ impl DisasmCommentEncoding {
         Self::ALL.get(index).copied().unwrap_or(Self::Auto)
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_index(&self) -> usize {
         Self::ALL.iter().position(|e| e == self).unwrap_or(0)
     }

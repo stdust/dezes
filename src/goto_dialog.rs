@@ -194,8 +194,14 @@ pub fn dialog_goto_events(app: &mut App, event: &Event) -> Result<bool> {
             return Ok(false);
         }
 
-        // Handle Shift + Left / Right / Home / End selection
-        if is_shift {
+        // Handle Shift + Left / Right / Home / End selection only (do not clear
+        // `goto_selection_all` for shifted characters like A-F, '+', or ':').
+        if is_shift
+            && matches!(
+                key.code,
+                KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+            )
+        {
             let cursor = app.goto_input.cursor();
             let val_char_len = app.goto_input.value().chars().count();
             app.goto_selection_anchor.get_or_insert(cursor);

@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "dezes"
-version = "0.8.2"
+version = "0.8.6"
 dependencies = [
  "arboard",
  "clap",

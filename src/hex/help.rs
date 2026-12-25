@@ -49,7 +49,8 @@ GLOBAL (any view)
   F5                   String References dialog
   F8                   Reload current file from disk
   F9 / Ctrl+O          Open File dialog
-  F10                  About / program info (paths, encodings, license)
+  Ctrl+S               Save / Save As file dialog
+  F10                  About / program info (paths, encodings, license; 'y' / Ctrl+C copies)
   F12                  Save and quit (same as ':wq')
   Alt+F1               Select Drive dialog
   Alt+F2               Toggle Offset <-> VA address display
@@ -64,7 +65,7 @@ GLOBAL (any view)
   Ctrl+X                Copy current VA to clipboard
   Ctrl+Left / '-'       Jump back to previous cursor position
   Ctrl+Right / '+'      Jump forward to next cursor position
-  Alt+L                 Log window (y copies it to the clipboard)
+  Alt+L                 Log window (y / Ctrl+C copies it to the clipboard)
   Ctrl+K                Modify Block dialog
   Ctrl+H                Wildcard Hex Pattern Replace dialog
   Ctrl+P                Patches list dialog (track & revert modified bytes)
@@ -152,6 +153,9 @@ DISASSEMBLY VIEW
                           (numbers are hex; add 't' for decimal, e.g.
                            'push 10' = 0x10, 'push 10t' = 10)
   y / Ctrl+C           Copy selected instructions to clipboard
+  Shift+C                Copy selected instruction bytes as hex
+  Shift+P                Copy selected instructions as a compact wildcard
+                         byte pattern (opcodes kept, operands are ??)
   Ctrl+E                 Edit Data dialog
   Ctrl+R                 Cross References (Xref) search
   F6                      Strings list (addresses shown as VA here)
@@ -182,8 +186,11 @@ HEADER VIEW
   Esc / q               Leave Header view
 
 HEADER VIEW - Section Tools (PE only, sidebar 5. Section)
+  a / n                Add New Section (default 0x1000)
+  d / Del              Delete Last Section
+  r                    Resize Section
+  f                    Dump Section to File
   Align Offset to VA    Set PointerToRawData = VirtualAddress
-  Add New Section       Append a section of a given size (default 0x1000)
   Remove ASLR           Clear IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE (0x0040)
   Note                  Edits stay in memory; ':w' writes them to disk
 
@@ -228,6 +235,24 @@ COMMAND LINE (':' to open)
   :set dimzero            Dim null bytes (independent of dimctrl)
   :set disasm_mem/reg/imm/kw/seg/import/import_fg/comment <color>
                           Disassembly colors, #rrggbb or a name
+
+DIFF VIEW (pass 2 files: dezes file1 file2)
+  Ctrl+F9               Open Compare File dialog (compare with another file)
+  Ctrl+[ / Ctrl+]       Close top / bottom pane and switch to single Hex View
+  F3 / Shift+F3         Jump to next / previous difference
+  Ctrl+F3 / Ctrl+S-F3   Repeat pattern search forward / backward in focused pane
+  Tab / Shift+Tab       Cycle focus: Top HEX -> Top Enc -> Bot HEX -> Bot Enc
+  Ctrl+U                Swap top and bottom files
+  Ctrl + arrows         Scroll bottom file only (top stays fixed)
+  Alt + arrows          Scroll top file only (bottom stays fixed)
+  Shift+arrows / [ ]    Select block in focused pane (mouse drag also works)
+  Ctrl+K / Ctrl+E       Modify Block / Edit Data on focused pane
+  Ctrl+B / Ctrl+H / F6  Find / Replace / Strings on focused pane
+  Ctrl+P / Alt+M / ;    Patches / Color block / Comment on focused pane
+  F2                    Enter / exit edit mode on focused pane and column
+  Ctrl+S / :w           Save / Save As file dialog
+  Ctrl+Z / Ctrl+Y       Undo / Redo on focused pane
+  Alt+F3                Revert byte under cursor on focused pane
 ";
 
 pub(crate) const HELP_KO: &str = "\
@@ -239,7 +264,8 @@ pub(crate) const HELP_KO: &str = "\
   F5                   문자열 참조 목록
   F8                   현재 파일 다시 로드 (새로고침)
   F9 / Ctrl+O          파일 열기 다이얼로그
-  F10                  프로그램 정보 (경로, 인코딩, 라이선스)
+  Ctrl+S               파일 저장 / 다른 이름으로 저장
+  F10                  프로그램 정보 (경로, 인코딩, 라이선스; 'y' / Ctrl+C 복사)
   F12                  저장하고 종료 (':wq'와 동일)
   Alt+F1               드라이브 선택
   Alt+F2               주소 표시 전환: 파일 옵셋 <-> VA
@@ -254,7 +280,7 @@ pub(crate) const HELP_KO: &str = "\
   Ctrl+X               현재 VA를 클립보드에 복사
   Ctrl+Left / '-'      이전 커서 위치로 되돌아가기
   Ctrl+Right / '+'     다음 커서 위치로 가기
-  Alt+L                로그 창 (y 로 클립보드 복사)
+  Alt+L                로그 창 (y / Ctrl+C 로 클립보드 복사)
   Ctrl+K               블록 일괄 수정
   Ctrl+H               와일드카드 16진 패턴 바꾸기
   Ctrl+P               패치 목록 다이얼로그 (수정 내역 확인 및 원복)
@@ -340,6 +366,9 @@ pub(crate) const HELP_KO: &str = "\
                         (숫자는 16진수, 10진수는 't' 접미사.
                          'push 10' = 0x10, 'push 10t' = 10)
   y / Ctrl+C           선택한 명령어를 클립보드로 복사
+  Shift+C               선택한 명령어 바이트를 16진수로 복사
+  Shift+P               선택한 명령어를 압축 와일드카드 패턴으로 복사
+                        (opcode 유지, operand는 ??)
   Ctrl+E               데이터 편집 다이얼로그
   Ctrl+R               Xref (상호 참조) 검색
   F6                   문자열 목록 (여기서는 주소가 VA)
@@ -370,8 +399,11 @@ pub(crate) const HELP_KO: &str = "\
   Esc / q              헤더 뷰 나가기
 
 헤더 뷰 - 섹션 도구 (PE 전용, 사이드바 5. Section 항목)
+  a / n                새 섹션 추가 (기본 크기 0x1000)
+  d / Del              마지막 섹션 삭제
+  r                    섹션 크기 변경
+  f                    섹션을 파일로 덤프
   Align Offset to VA   PointerToRawData = VirtualAddress 로 맞춤
-  Add New Section      지정한 크기의 섹션 추가 (기본 0x1000)
   Remove ASLR          ASLR 제거 (0x0040 비트 클리어, 예: 0x8140 -> 0x8100)
   참고                 수정은 메모리에만 남음. ':w'로 디스크에 기록
 
@@ -416,6 +448,24 @@ pub(crate) const HELP_KO: &str = "\
   :set dimzero         널 바이트 흐리게 (dimctrl과 독립)
   :set disasm_mem/reg/imm/kw/seg/import/import_fg/comment <색>
                        디스어셈블 색상. #rrggbb 또는 색 이름
+
+비교 뷰 (파일 2개 인자 실행: dezes file1 file2)
+  Ctrl+F9               비교할 파일 열기 (현재 파일과 다른 파일 비교)
+  Ctrl+[ / Ctrl+]       위 창 / 아래 창 닫고 단일 헥스 뷰로 전환
+  F3 / Shift+F3         다음 / 이전 차이점으로 이동
+  Ctrl+F3 / Ctrl+S-F3   포커스된 파일에서 패턴 검색 다음 / 이전 이동
+  Tab / Shift+Tab       포커스 순환: 위 HEX -> 위 인코딩 -> 아래 HEX -> 아래 인코딩
+  Ctrl+U                위 / 아래 파일 위치 교체
+  Ctrl + 화살표          위 화면 고정, 아래 파일만 스크롤
+  Alt + 화살표           아래 화면 고정, 위 파일만 스크롤
+  Shift+화살표 / [ ]     포커스된 파일 블록 선택 (마우스 드래그 지원)
+  Ctrl+K / Ctrl+E       포커스된 파일 블록 일괄수정 / 데이터 편집
+  Ctrl+B / Ctrl+H / F6  포커스된 파일 패턴 찾기 / 바꾸기 / 문자열 목록
+  Ctrl+P / Alt+M / ;    포커스된 파일 패치 목록 / 블록 색칠 / 주석
+  F2                    포커스된 창/칼럼 편집 모드 진입/종료
+  Ctrl+S / :w           파일 저장 / 다른 이름으로 저장
+  Ctrl+Z / Ctrl+Y       포커스된 파일 되돌리기 / 다시실행
+  Alt+F3                포커스된 파일 커서 바이트 복원
 ";
 
 pub(crate) const HELP_ZH: &str = "\
@@ -427,7 +477,8 @@ pub(crate) const HELP_ZH: &str = "\
   F5                   字符串引用列表
   F8                   重新从磁盘加载当前文件 (刷新)
   F9 / Ctrl+O          打开文件对话框
-  F10                  程序信息 (路径、编码、许可证)
+  Ctrl+S               保存 / 另存为文件对话框
+  F10                  程序信息 (路径、编码、许可证；'y' / Ctrl+C 复制)
   F12                  保存并退出 (等同 ':wq')
   Alt+F1               选择驱动器
   Alt+F2               地址显示切换：文件偏移 <-> VA
@@ -442,7 +493,7 @@ pub(crate) const HELP_ZH: &str = "\
   Ctrl+X               复制当前 VA 到剪贴板
   Ctrl+Left / '-'      返回上一个光标位置
   Ctrl+Right / '+'     前进到下一个光标位置
-  Alt+L                日志窗口 (y 复制到剪贴板)
+  Alt+L                日志窗口 (y / Ctrl+C 复制到剪贴板)
   Ctrl+K               批量修改块
   Ctrl+H               通配符十六进制模式替换
   Ctrl+P               补丁列表对话框 (追踪并还原修改字节)
@@ -528,6 +579,9 @@ pub(crate) const HELP_ZH: &str = "\
                         (数字为十六进制；十进制加 't'，
                          'push 10' = 0x10，'push 10t' = 10)
   y / Ctrl+C           复制所选指令到剪贴板
+  Shift+C               将所选指令字节复制为十六进制
+  Shift+P               将所选指令复制为紧凑通配符字节模式
+                         (保留操作码，操作数为 ??)
   Ctrl+E               数据编辑对话框
   Ctrl+R               交叉引用 (Xref) 搜索
   F6                   字符串列表 (此处地址显示为 VA)
@@ -558,8 +612,11 @@ pub(crate) const HELP_ZH: &str = "\
   Esc / q              离开头部视图
 
 头部视图 - 节工具 (仅 PE，侧栏 5. Section 项)
+  a / n                追加新节 (默认大小 0x1000)
+  d / Del              删除最后一个节
+  r                    调整节大小
+  f                    转储节到文件
   Align Offset to VA   令 PointerToRawData = VirtualAddress
-  Add New Section      追加一个指定大小的节 (默认 0x1000)
   Remove ASLR          清除 ASLR (0x0040 标志，如 0x8140 -> 0x8100)
   注意                 修改只在内存中，':w' 才写入磁盘
 
@@ -604,6 +661,24 @@ pub(crate) const HELP_ZH: &str = "\
   :set dimzero         淡化空字节 (与 dimctrl 独立)
   :set disasm_mem/reg/imm/kw/seg/import/import_fg/comment <颜色>
                        反汇编颜色，#rrggbb 或颜色名
+
+对比视图 (传入2个文件参数: dezes file1 file2)
+  Ctrl+F9               打开对比文件对话框（与另一文件对比）
+  Ctrl+[ / Ctrl+]       关闭上方 / 下方窗格并切换到单窗格十六进制视图
+  F3 / Shift+F3         跳转到下一处 / 上一处差异
+  Ctrl+F3 / Ctrl+S-F3   在当前焦点窗格中重复查找下一处 / 上一处匹配
+  Tab / Shift+Tab       焦点循环: 上HEX -> 上编码 -> 下HEX -> 下编码
+  Ctrl+U                交换上下两个文件
+  Ctrl + 方向键          固定上方，仅滚动下方文件
+  Alt + 方向键           固定下方，仅滚动上方文件
+  Shift+方向键 / [ ]     在焦点窗格中选择数据块（支持鼠标拖拽）
+  Ctrl+K / Ctrl+E       焦点窗格批量修改块 / 编辑数据
+  Ctrl+B / Ctrl+H / F6  焦点窗格查找 / 替换 / 字符串列表
+  Ctrl+P / Alt+M / ;    焦点窗格补丁列表 / 块着色 / 注释
+  F2                    进入/退出当前焦点窗格编辑模式
+  Ctrl+S / :w           保存 / 另存为文件对话框
+  Ctrl+Z / Ctrl+Y       撤销 / 重做当前焦点文件
+  Alt+F3                还原当前焦点文件光标字节
 ";
 
 pub fn dialog_help_draw(app: &mut App, frame: &mut Frame) {
@@ -761,8 +836,9 @@ mod help_translation_tests {
         // One per section, plus the ones most recently moved.
         let keys = [
             "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F12", "Ctrl+B", "Ctrl+C",
-            "Ctrl+E", "Ctrl+G", "Ctrl+K", "Ctrl+R", "Ctrl+X", "Ctrl+Z", "Shift+V", "Alt+E",
-            "Alt+M", "Alt+N", "Alt+F2", "Alt+F3", ":set lang", ":set view",
+            "Ctrl+E", "Ctrl+G", "Ctrl+K", "Ctrl+R", "Ctrl+S", "Ctrl+X", "Ctrl+Z", "Shift+V", "Alt+E",
+            "Alt+M", "Alt+N", "Alt+F2", "Alt+F3", ":set lang", ":set view", "Shift+C",
+            "Shift+P",
         ];
         for (name, text) in [("ko", HELP_KO), ("cn", HELP_ZH), ("en", HELP_EN)] {
             for key in keys {

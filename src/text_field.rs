@@ -107,7 +107,7 @@ pub fn render_window(
     let mut cur_style = base;
 
     for (char_idx, c) in input.value().chars().enumerate() {
-        let w = c.width().unwrap_or(1);
+        let w = c.width().unwrap_or(0);
         let char_col = current_col;
         current_col += w;
 
@@ -115,8 +115,8 @@ pub fn render_window(
         if current_col <= skip {
             continue;
         }
-        // Stop if character starts at or after the window end
-        if char_col >= max_col {
+        // Stop if character extends past the window end
+        if char_col >= max_col || (w > 0 && current_col > max_col) {
             break;
         }
 
@@ -133,7 +133,13 @@ pub fn render_window(
             }
             cur_style = style;
         }
-        cur_text.push(c);
+        // A wide character straddling the left scroll boundary emits a space
+        // placeholder so remaining columns stay aligned with `visual_cursor()`.
+        if char_col < skip {
+            cur_text.push(' ');
+        } else {
+            cur_text.push(c);
+        }
     }
 
     if !cur_text.is_empty() {
@@ -147,13 +153,23 @@ pub fn render_window(
 ///
 /// Returns whether the text changed.
 fn replace_selection(input: &mut Input, anchor: &mut Option<usize>, with: &str) -> bool {
-    let (before, selected, after) = split(input, *anchor);
+    let value = input.value();
+    let (before, selected, after) = match selection(input, *anchor) {
+        Some((start, end)) => {
+            let (b_start, b_end) = (byte_at(value, start), byte_at(value, end));
+            (&value[..b_start], &value[b_start..b_end], &value[b_end..])
+        }
+        None => {
+            let b = byte_at(value, input.cursor());
+            (&value[..b], "", &value[b..])
+        }
+    };
     if selected.is_empty() && with.is_empty() {
         return false;
     }
     let cursor = char_len(before) + char_len(with);
-    let value = format!("{}{}{}", before, with, after);
-    *input = Input::new(value).with_cursor(cursor);
+    let new_value = format!("{}{}{}", before, with, after);
+    *input = Input::new(new_value).with_cursor(cursor);
     *anchor = None;
     true
 }
@@ -667,5 +683,14 @@ mod adoption_tests {
         assert!(!res);
         assert_eq!(selection(&app.goto_input, app.goto_selection_anchor), Some((0, 12)));
         assert_eq!(app.goto_input.cursor(), 12);
+    }
+
+    #[test]
+    fn replace_selection_inserts_at_cursor_when_no_selection() {
+        let mut input = Input::new("abcd".to_string()).with_cursor(2);
+        let mut anchor = None;
+        assert!(replace_selection(&mut input, &mut anchor, "XY"));
+        assert_eq!(input.value(), "abXYcd");
+        assert_eq!(input.cursor(), 4);
     }
 }

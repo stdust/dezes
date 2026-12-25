@@ -34,11 +34,11 @@ fn mouse_column_to_byte(
     addr_width: usize,
     bpl: usize,
 ) -> (usize, crate::editor::EditingTarget) {
-    let addr_col_width = addr_width + 1;
-    let hex_width = bpl * 3;
-    let hex_start = addr_col_width + 1;
+    let hex_width = (bpl * 3).saturating_sub(1);
+    let hex_start = addr_width + 1;
     let enc1_start = hex_start + hex_width + 1;
-    let enc1_width = (app.hex_view.last_ascii_width as usize).max(bpl);
+    let enc1_name_len = app.text_view.table.name().len() + 2;
+    let enc1_width = bpl.max(enc1_name_len);
     let enc2_start = enc1_start + enc1_width + 1;
 
     if col_idx >= hex_start && col_idx < hex_start + hex_width {
@@ -51,7 +51,7 @@ fn mouse_column_to_byte(
             (col_idx - enc2_start).min(bpl.saturating_sub(1)),
             crate::editor::EditingTarget::Enc2,
         )
-    } else if col_idx >= enc1_start {
+    } else if col_idx >= enc1_start && col_idx < enc1_start + enc1_width {
         (
             (col_idx - enc1_start).min(bpl.saturating_sub(1)),
             crate::editor::EditingTarget::Enc1,
@@ -130,35 +130,42 @@ pub fn dispatch_event(app: &mut App, event: Event) -> Result<bool> {
                 app.dialog_renderer = None;
                 app.state = UIState::Normal;
             }
-            if key.code == KeyCode::Right && key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::ALT) {
-                if let Some((view, offset)) = app.result_return.take() {
-                    app.state = UIState::Normal;
-                    app.dialog_renderer = None;
-                    app.dialog_2nd_renderer = None;
-                    app.editor_view = view;
-                    app.goto(offset);
-                    app.align_page_for_view();
-                    return Ok(false);
-                }
+            if app.editor_view != AppView::Diff
+                && key.code == KeyCode::Right
+                && key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::ALT)
+                && let Some((view, offset)) = app.result_return.take()
+            {
+                app.state = UIState::Normal;
+                app.dialog_renderer = None;
+                app.dialog_2nd_renderer = None;
+                app.editor_view = view;
+                app.goto(offset);
+                app.align_page_for_view();
+                return Ok(true);
             }
             match app.state {
                 UIState::Normal | UIState::Error => {
-                    if app.editor_view == AppView::Header && key.code == KeyCode::Enter {
+                    if app.editor_view == AppView::Diff {
+                        crate::diff::events::diff_normal_events(app, key)?;
+                    } else if app.editor_view == AppView::Header && key.code == KeyCode::Enter {
                         // In Header view, Enter is handled by the header handler (jump to offset)
                         header::events::header_view_events(app, key)?;
                     } else {
                         let view_before = app.editor_view;
                         let state_before = app.state;
-                        global::events::handle_global_events(app, key)?;
-                        // If global handler changed state (e.g. opened a dialog), don't pass event to view
-                        if app.state == state_before
-                            && (key.code != KeyCode::Enter || app.editor_view == view_before)
+                        let consumed = global::events::handle_global_events(app, key)?;
+                        // If global handler consumed the key, switched view, or opened a dialog,
+                        // do not also forward the same key to the active view handler.
+                        if !consumed
+                            && app.state == state_before
+                            && app.editor_view == view_before
                         {
                             match app.editor_view {
                                 AppView::Hex => { hex::events::hex_mode_events(app, key)?; },
                                 AppView::Text => { text::events::text_mode_events(app, key)?; },
                                 AppView::Header => { header::events::header_view_events(app, key)?; },
                                 AppView::Disasm => { crate::disasm::events::disasm_mode_events(app, key)?; },
+                                AppView::Diff => {}
                             }
                         }
                     }
@@ -186,15 +193,25 @@ pub fn dispatch_event(app: &mut App, event: Event) -> Result<bool> {
                 UIState::DialogGoto => { crate::goto_dialog::dialog_goto_events(app, &event)?; },
                 UIState::DialogHeaderEdit => { header::edit_dialog::handle_dialog_header_edit_events(app, &event)?; },
                 UIState::Command => { commands::command_events(app, &event)?; },
-                UIState::HexEditing => { hex::edit::edit_events(app, key)?; },
+                UIState::HexEditing => {
+                    if app.editor_view == AppView::Diff {
+                        crate::diff::events::diff_edit_events(app, key)?;
+                    } else {
+                        hex::edit::edit_events(app, key)?;
+                    }
+                },
                 UIState::HexSelection => {
-                    // Global shortcuts (Ctrl+G, Ctrl+H, ':', F-keys, ...) work
-                    // even while a selection is live, so a selection never
-                    // silently eats a shortcut the user expects to work.
-                    let state_before = app.state;
-                    global::events::handle_global_events(app, key)?;
-                    if app.state == state_before {
-                        hex::selection::select_events(app, key)?;
+                    if app.editor_view == AppView::Diff {
+                        crate::diff::events::diff_normal_events(app, key)?;
+                    } else {
+                        // Global shortcuts (Ctrl+G, Ctrl+H, ':', F-keys, ...) work
+                        // even while a selection is live, so a selection never
+                        // silently eats a shortcut the user expects to work.
+                        let state_before = app.state;
+                        global::events::handle_global_events(app, key)?;
+                        if app.state == state_before {
+                            hex::selection::select_events(app, key)?;
+                        }
                     }
                 },
                 UIState::DialogStrings => { hex::strings::dialog_strings_events(app, &event)?; },
@@ -204,6 +221,7 @@ pub fn dispatch_event(app: &mut App, event: Event) -> Result<bool> {
                 UIState::DialogSettings => { global::settings::dialog_settings_events(app, key)?; },
                 UIState::DialogComment => { hex::comment::dialog_comment_events(app, &event)?; },
                 UIState::DialogBase => { global::base::dialog_base_events(app, &event)?; },
+                UIState::DialogSaveFile => { global::save::dialog_save_events(app, &event)?; },
                 UIState::DialogNames => { hex::names::dialog_names_events(app, &event)?; },
                 UIState::DialogNamesRegex => { hex::names::dialog_names_regex_events(app, &event)?; },
                 UIState::DialogBookmarks => { hex::bookmark::dialog_bookmarks_events(app, &event)?; },
@@ -229,7 +247,10 @@ pub fn dispatch_event(app: &mut App, event: Event) -> Result<bool> {
         Event::Resize(width, _height) if app.config.hex_mode_bytes_per_line_auto => {
             // Dragging the terminal narrower used to underflow twice here
             // (`width - 9` on a u16, then `max - 1` when max was 0) and abort.
-            app.config.hex_mode_bytes_per_line = crate::util::max_bytes_per_line(width);
+            let addr_w = app.get_addr_col_width();
+            let dual_enc = app.hex_view.enc2_table.is_some();
+            let scrollbar = app.config.scrollbar;
+            app.config.hex_mode_bytes_per_line = crate::util::max_bytes_per_line_for(width, addr_w, dual_enc, scrollbar);
         }
         // Any dialog (help, search, calculator, etc.) owns the mouse while it is
         // open. Without this guard, a wheel scroll while a dialog was showing
@@ -263,11 +284,15 @@ pub fn dispatch_event(app: &mut App, event: Event) -> Result<bool> {
             return Ok(true);
         }
         Event::Mouse(_)
-            if !matches!(app.state, UIState::Normal | UIState::HexSelection | UIState::Error) =>
+            if !(matches!(app.state, UIState::Normal | UIState::HexSelection | UIState::Error)
+                || (app.editor_view == AppView::Diff && app.state == UIState::HexEditing)) =>
         {
             return Ok(false);
         }
         Event::Mouse(mouse) => {
+            if matches!(mouse.kind, ratatui::crossterm::event::MouseEventKind::Moved) {
+                return Ok(false);
+            }
             if app.state == UIState::Error {
                 app.dialog_renderer = None;
                 app.state = UIState::Normal;
@@ -390,6 +415,102 @@ pub fn dispatch_event(app: &mut App, event: Event) -> Result<bool> {
                 return Ok(true);
             }
 
+            if app.editor_view == crate::editor::AppView::Diff {
+                let bpl = app.config.hex_mode_bytes_per_line.max(1);
+                let addr_width = app.get_addr_col_width();
+                let ctrl = mouse.modifiers.contains(ratatui::crossterm::event::KeyModifiers::CONTROL);
+                let alt = mouse.modifiers.contains(ratatui::crossterm::event::KeyModifiers::ALT);
+                let pane_areas = app
+                    .diff_view
+                    .as_ref()
+                    .map(|d| (d.top_content_area, d.bottom_content_area));
+                match mouse.kind {
+                    ratatui::crossterm::event::MouseEventKind::Down(
+                        ratatui::crossterm::event::MouseButton::Left,
+                    ) => {
+                        let (byte_in_row, target) =
+                            mouse_column_to_byte(app, mouse.column as usize, addr_width, bpl);
+                        if let Some((top_a, bot_a)) = pane_areas {
+                            if mouse.row >= top_a.y && mouse.row < top_a.y + top_a.height {
+                                let row = (mouse.row - top_a.y) as usize;
+                                app.diff_click_cell(
+                                    crate::diff::DiffPaneId::Top,
+                                    target,
+                                    row,
+                                    byte_in_row,
+                                    false,
+                                );
+                            } else if mouse.row >= bot_a.y && mouse.row < bot_a.y + bot_a.height {
+                                let row = (mouse.row - bot_a.y) as usize;
+                                app.diff_click_cell(
+                                    crate::diff::DiffPaneId::Bottom,
+                                    target,
+                                    row,
+                                    byte_in_row,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    ratatui::crossterm::event::MouseEventKind::Drag(
+                        ratatui::crossterm::event::MouseButton::Left,
+                    ) => {
+                        let (byte_in_row, target) =
+                            mouse_column_to_byte(app, mouse.column as usize, addr_width, bpl);
+                        if let Some((top_a, bot_a)) = pane_areas {
+                            if mouse.row >= top_a.y && mouse.row < top_a.y + top_a.height {
+                                let row = (mouse.row - top_a.y) as usize;
+                                app.diff_click_cell(
+                                    crate::diff::DiffPaneId::Top,
+                                    target,
+                                    row,
+                                    byte_in_row,
+                                    true,
+                                );
+                            } else if mouse.row >= bot_a.y && mouse.row < bot_a.y + bot_a.height {
+                                let row = (mouse.row - bot_a.y) as usize;
+                                app.diff_click_cell(
+                                    crate::diff::DiffPaneId::Bottom,
+                                    target,
+                                    row,
+                                    byte_in_row,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    ratatui::crossterm::event::MouseEventKind::Up(
+                        ratatui::crossterm::event::MouseButton::Left,
+                    ) => {
+                        if app.state == UIState::HexSelection {
+                            app.state = UIState::Normal;
+                        }
+                    }
+                    ratatui::crossterm::event::MouseEventKind::ScrollUp => {
+                        let step = -(3 * bpl as isize);
+                        if ctrl && !alt {
+                            app.diff_scroll_pane(crate::diff::DiffPaneId::Bottom, step);
+                        } else if alt && !ctrl {
+                            app.diff_scroll_pane(crate::diff::DiffPaneId::Top, step);
+                        } else {
+                            app.diff_move_synced(step, false);
+                        }
+                    }
+                    ratatui::crossterm::event::MouseEventKind::ScrollDown => {
+                        let step = 3 * bpl as isize;
+                        if ctrl && !alt {
+                            app.diff_scroll_pane(crate::diff::DiffPaneId::Bottom, step);
+                        } else if alt && !ctrl {
+                            app.diff_scroll_pane(crate::diff::DiffPaneId::Top, step);
+                        } else {
+                            app.diff_move_synced(step, false);
+                        }
+                    }
+                    _ => {}
+                }
+                return Ok(true);
+            }
+
             let bpl = app.config.hex_mode_bytes_per_line.max(1);
             let addr_width = app.get_addr_col_width();
             let page_start = app.reader.page_start;
@@ -485,24 +606,11 @@ pub fn dispatch_event(app: &mut App, event: Event) -> Result<bool> {
                         return Ok(true);
                     }
                     ratatui::crossterm::event::MouseEventKind::ScrollUp => {
-                        if app.text_view.cursor.0 >= 3 {
-                            app.text_view.cursor.0 -= 3;
-                        } else {
-                            app.text_view.cursor.0 = 0;
-                        }
-                        if app.text_view.scroll_offset.0 >= 3 {
-                            app.text_view.scroll_offset.0 -= 3;
-                        } else {
-                            app.text_view.scroll_offset.0 = 0;
-                        }
+                        crate::text::events::scroll_window(app, 3, false);
                         return Ok(true);
                     }
                     ratatui::crossterm::event::MouseEventKind::ScrollDown => {
-                        let max_l = app.text_view.lines_to_show.saturating_sub(1);
-                        app.text_view.cursor.0 = (app.text_view.cursor.0 + 3).min(max_l);
-                        if (app.text_view.scroll_offset.0 as usize) + 3 < app.text_view.lines_to_show {
-                            app.text_view.scroll_offset.0 += 3;
-                        }
+                        crate::text::events::scroll_window(app, 3, true);
                         return Ok(true);
                     }
                     _ => {}
@@ -602,7 +710,8 @@ pub fn dispatch_event(app: &mut App, event: Event) -> Result<bool> {
                 _ => {}
             }
         }
-        _ => {}
+        Event::Key(_) => return Ok(false),
+        _ => return Ok(false),
     }
     Ok(true)
 }
@@ -657,15 +766,18 @@ fn header_mouse(app: &mut App, mouse: &ratatui::crossterm::event::MouseEvent) {
                 let tools_h = (tools_needed as u16).min(total_h.saturating_sub(6)).max(4);
                 let tools_top_y = total_h.saturating_sub(tools_h);
 
-                if mouse.row >= tools_top_y {
-                    let tool_row = (mouse.row.saturating_sub(tools_top_y + 1)) as usize;
+                if mouse.row > tools_top_y && mouse.row < total_h.saturating_sub(1) {
+                    let Some(tool_row) = mouse.row.checked_sub(tools_top_y + 1) else {
+                        return;
+                    };
+                    let tool_row = tool_row as usize;
                     if tool_row < 6 {
                         app.header_view.detail_index = sec_count + tool_row;
                         crate::header::formats::pe::events::run_section_tool(app, tool_row);
                         app.last_left_click = Some((now, mouse.row, mouse.column));
                         return;
                     }
-                } else {
+                } else if mouse.row < tools_top_y {
                     let Some(table_row) = mouse.row.checked_sub(2) else { return };
                     let sel_table_idx = if app.header_view.detail_index < sec_count {
                         app.header_view.detail_index
@@ -673,7 +785,7 @@ fn header_mouse(app: &mut App, mouse: &ratatui::crossterm::event::MouseEvent) {
                         app.header_view.tools_section_index.min(sec_count.saturating_sub(1))
                     };
                     let table_h = total_h.saturating_sub(tools_h);
-                    let visible_rows = (table_h as usize).saturating_sub(2);
+                    let visible_rows = (table_h as usize).saturating_sub(3);
                     let (start_idx, _) = crate::header::formats::pe::fields::visible_window(
                         sec_count,
                         sel_table_idx,
@@ -701,7 +813,11 @@ fn header_mouse(app: &mut App, mouse: &ratatui::crossterm::event::MouseEvent) {
             let Some(row) = row.checked_sub(1) else { return }; // column headings
             let max = crate::header::formats::pe::events::max_detail_index_for_mouse(app);
             let total = max + 1;
-            let visible_rows = (app.screen.height as usize).saturating_sub(4);
+            let visible_rows = if app.header_view.last_detail_rows > 0 {
+                app.header_view.last_detail_rows
+            } else {
+                (app.screen.height as usize).saturating_sub(5)
+            };
             let (start_idx, _) = crate::header::formats::pe::fields::visible_window(
                 total,
                 app.header_view.detail_index,
@@ -782,12 +898,12 @@ pub fn handle_replace_pattern_events(app: &mut App, event: &Event) -> Result<boo
                 return Ok(false);
             }
             // Replace 1 match (Alt+R)
-            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::ALT) => {
+            KeyCode::Char('r') | KeyCode::Char('R') if key.modifiers.contains(KeyModifiers::ALT) => {
                 execute_replace_one(app);
                 return Ok(false);
             }
             // Replace All (Alt+A)
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::ALT) => {
+            KeyCode::Char('a') | KeyCode::Char('A') if key.modifiers.contains(KeyModifiers::ALT) => {
                 execute_replace_all(app);
                 return Ok(false);
             }
@@ -812,7 +928,7 @@ fn replace_field(app: &mut App) -> (&mut tui_input::Input, &mut Option<usize>) {
     (input, &mut dialog.anchor)
 }
 
-fn execute_find(app: &mut App, forward: bool) {
+fn execute_find(app: &mut App, forward: bool) -> bool {
     use crate::hex::pattern_engine::{HexPattern, HexReplacer};
 
     let search_str = app.hex_view.replace_dialog.search_input.value().to_string();
@@ -823,7 +939,7 @@ fn execute_find(app: &mut App, forward: bool) {
         Err(e) => {
             app.hex_view.replace_dialog.error_message = Some(e.to_string());
             app.hex_view.replace_dialog.status_message = None;
-            return;
+            return false;
         }
     };
 
@@ -832,7 +948,7 @@ fn execute_find(app: &mut App, forward: bool) {
         Err(e) => {
             app.hex_view.replace_dialog.error_message = Some(e.to_string());
             app.hex_view.replace_dialog.status_message = None;
-            return;
+            return false;
         }
     };
 
@@ -875,7 +991,7 @@ fn execute_find(app: &mut App, forward: bool) {
         Err(message) => {
             app.hex_view.replace_dialog.error_message = Some(message);
             app.hex_view.replace_dialog.status_message = None;
-            return;
+            return false;
         }
     };
 
@@ -916,10 +1032,12 @@ fn execute_find(app: &mut App, forward: bool) {
         // Same wording as the Find dialog and F3: "Match (1341/2063) offset : 0x2290".
         app.hex_view.replace_dialog.status_message =
             Some(crate::hex::search::match_position_message(app, hit));
+        true
     } else {
         app.hex_view.replace_dialog.error_message = None;
         app.hex_view.replace_dialog.status_message =
             Some(crate::i18n::M::FindNoMatch.tr(app.config.lang).to_string());
+        false
     }
 }
 
@@ -969,8 +1087,11 @@ fn execute_replace_one(app: &mut App) {
         // `execute_find_next` overwrites the status with the next match and its
         // count, which is the more useful of the two, so this is only what shows
         // when there is no next match.
+        let saved_status = message.clone();
         app.hex_view.replace_dialog.status_message = Some(message);
-        execute_find(app, true);
+        if !execute_find(app, true) {
+            app.hex_view.replace_dialog.status_message = Some(saved_status);
+        }
     } else {
         app.hex_view.replace_dialog.error_message = None;
         app.hex_view.replace_dialog.status_message =
@@ -1194,6 +1315,9 @@ mod modified_fkey_tests {
                 AppView::Header => {
                     let _ = crate::header::events::header_view_events(app, key);
                 }
+                AppView::Diff => {
+                    let _ = crate::diff::events::diff_normal_events(app, key);
+                }
             }
         }
     }
@@ -1309,10 +1433,10 @@ mod modified_fkey_tests {
         assert_eq!(app.status_bar_selection, Some((5, 9)));
 
         // Verify clipboard if available
-        if let Ok(clip) = &mut app.clipboard {
-            if let Ok(text) = clip.get_text() {
-                assert_eq!(text, "0x30");
-            }
+        if let Ok(clip) = &mut app.clipboard
+            && let Ok(text) = clip.get_text()
+        {
+            assert_eq!(text, "0x30");
         }
 
         // 4. Double click copies full string
@@ -1333,11 +1457,33 @@ mod modified_fkey_tests {
         });
         let _ = dispatch_event(&mut app, click2);
         assert_eq!(app.status_bar_selection, Some((0, 18))); // "HEX: 0x30  DEC: 48" length is 18
-        if let Ok(clip) = &mut app.clipboard {
-            if let Ok(text) = clip.get_text() {
-                assert_eq!(text, "HEX: 0x30  DEC: 48");
-            }
+        if let Ok(clip) = &mut app.clipboard
+            && let Ok(text) = clip.get_text()
+        {
+            assert_eq!(text, "HEX: 0x30  DEC: 48");
         }
+    }
+
+    #[test]
+    fn hex_mouse_column_matches_draw_layout() {
+        let app = App::new();
+        let addr_width = 8;
+        let bpl = 16;
+        let hex_start = addr_width + 1; // 9
+        let (byte, target) = mouse_column_to_byte(&app, hex_start, addr_width, bpl);
+        assert_eq!(byte, 0);
+        assert_eq!(target, crate::editor::EditingTarget::Hex);
+
+        // 15th byte in hex view: hex_start + 15 * 3 = 9 + 45 = 54
+        let (byte15, target15) = mouse_column_to_byte(&app, hex_start + 45, addr_width, bpl);
+        assert_eq!(byte15, 15);
+        assert_eq!(target15, crate::editor::EditingTarget::Hex);
+
+        // Enc1 start: hex_start + (16 * 3 - 1) + 1 = 9 + 47 + 1 = 57
+        let enc1_start = hex_start + (bpl * 3 - 1) + 1;
+        let (byte_enc, target_enc) = mouse_column_to_byte(&app, enc1_start, addr_width, bpl);
+        assert_eq!(byte_enc, 0);
+        assert_eq!(target_enc, crate::editor::EditingTarget::Enc1);
     }
 }
 

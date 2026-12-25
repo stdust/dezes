@@ -9,30 +9,38 @@ use crate::{app::App, commands::parse_command};
 /// Recognised before the line is executed, so the log can say why it was skipped
 /// rather than the program simply vanishing.
 fn is_quit_command(line: &str) -> bool {
-    let head = line
-        .trim_start_matches(':')
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let trimmed = line.strip_prefix('\u{FEFF}').unwrap_or(line).trim();
+    let raw = trimmed.trim_start_matches(':');
+    let first = shell_words::split(raw)
+        .ok()
+        .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) })
+        .unwrap_or_else(|| raw.split_whitespace().next().unwrap_or("").to_string());
+    let head = first.trim_start_matches(':').to_ascii_lowercase();
     matches!(head.as_str(), "q" | "quit" | "wq" | "x" | "exit")
 }
 
 /// Only configuration and non-destructive commands are permitted during startup
 /// replay. File writes, saves, log exports, and file-opening commands are blocked
-/// to prevent malicious `.dzsrc` execution.
+/// to prevent malicious `.dzsrc` execution. Uses `shell_words::split` to match
+/// `parse_command` so quoted/escaped names cannot bypass the filter.
 pub fn is_safe_startup_command(line: &str) -> bool {
     if is_quit_command(line) {
         return false;
     }
-    let raw = line.trim_start_matches(':');
-    let mut words = raw.split_whitespace();
-    let head = words.next().unwrap_or("").to_ascii_lowercase();
+    let trimmed = line.strip_prefix('\u{FEFF}').unwrap_or(line).trim();
+    let raw = trimmed.trim_start_matches(':');
+    let Ok(words) = shell_words::split(raw) else {
+        return false;
+    };
+    let Some(first) = words.first() else {
+        return true;
+    };
+    let head = first.trim_start_matches(':').to_ascii_lowercase();
 
     if matches!(head.as_str(), "w" | "write" | "wb" | "wblock" | "o" | "open") {
         return false;
     }
-    if head == "log" && let Some(sub) = words.next() && sub.eq_ignore_ascii_case("save") {
+    if head == "log" && words.get(1).is_some_and(|sub| sub.eq_ignore_ascii_case("save")) {
         return false;
     }
 
@@ -80,22 +88,30 @@ impl App {
         }
 
         // If no configuration file exists, create .dzsrc in the executable directory
+        // or fall back to user home directory if exe_dir is read-only
         if found_path.is_none() {
             let default_path = exe_dir.join(crate::app::INIT_FILE);
             let default_content = "# dezes initialization configuration\n";
             if fs::write(&default_path, default_content).is_ok() {
                 App::log(self, format!("Created default .dzsrc at: {}", default_path.display()));
                 found_path = Some(default_path);
+            } else if let Some(user_dirs) = UserDirs::new() {
+                let home_path = user_dirs.home_dir().join(crate::app::INIT_FILE);
+                if fs::write(&home_path, default_content).is_ok() {
+                    App::log(self, format!("Created default .dzsrc in home dir: {}", home_path.display()));
+                    found_path = Some(home_path);
+                }
             }
         }
 
         if let Some(path) = found_path
             && let Ok(data) = fs::read_to_string(&path)
         {
+            let clean_data = data.strip_prefix('\u{FEFF}').unwrap_or(&data);
             App::log(self, format!("Loading startup config from: {}", path.display()));
                 self.initfile_loaded = Some(path.clone());
                 self.loading_initfile = true;
-                for cmdline in data.lines() {
+                for cmdline in clean_data.lines() {
                     let trimmed = cmdline.trim();
                     // Skip empty lines and comments
                     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -121,10 +137,9 @@ impl App {
                     }
                 }
                 self.loading_initfile = false;
-                if self.state == crate::editor::UIState::Error {
-                    self.state = crate::editor::UIState::Normal;
-                }
+                self.state = crate::editor::UIState::Normal;
                 self.dialog_renderer = None;
+                self.dialog_2nd_renderer = None;
             }
 
         Ok(())
@@ -289,9 +304,10 @@ mod initfile_tests {
         use super::is_safe_startup_command;
         for line in [
             "w", ":w", "w file.bin", ":write file.bin", "wb", ":wb",
+            "'w' file.bin", "\"o\" evil.bin", "\\wq out.bin", "\":log\" \"save\" x.log",
             "o evil.bin", ":open evil.bin",
             "log save out.txt", ":log save C:\\evil.log",
-            "q", ":q", "quit", ":quit", "wq", ":wq", "x", ":x", "exit",
+            "q", ":q", "'q'", "quit", ":quit", "wq", ":wq", "x", ":x", "exit",
         ] {
             assert!(!is_safe_startup_command(line), "'{}' should be blocked", line);
         }

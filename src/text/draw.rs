@@ -8,15 +8,17 @@ use ratatui::{
 use crate::app::App;
 
 pub fn get_visual_lines(app: &App) -> Vec<String> {
-    app.with_effective_buffer(|buffer| {
-        if buffer.is_empty() {
-            return vec![String::new()];
-        }
-        let start = app.reader.page_start.min(buffer.len());
-        let width = app.text_view.area_width.max(1) as usize;
-        let height = app.text_view.area_height.max(1) as usize;
-        let limit = (height * width * 4).min(buffer.len() - start);
-        let (text, _) = app.text_view.table.decode_without_bom_handling(&buffer[start..start + limit]);
+    let buf_len = app.file_info.buffer_len();
+    if buf_len == 0 {
+        return vec![String::new()];
+    }
+    let start = app.reader.page_start.min(buf_len);
+    let width = app.text_view.area_width.max(1) as usize;
+    let height = app.text_view.area_height.max(1) as usize;
+    let limit = (height.saturating_mul(width).saturating_mul(4)).min(buf_len - start);
+    let mut win = vec![0u8; limit];
+    let n = app.read_effective_slice(start, &mut win);
+    let (text, _) = app.text_view.table.decode_without_bom_handling(&win[..n]);
 
         let mut visual_lines = Vec::new();
         use unicode_width::UnicodeWidthChar;
@@ -53,11 +55,10 @@ pub fn get_visual_lines(app: &App) -> Vec<String> {
             }
         }
 
-        if visual_lines.is_empty() {
-            visual_lines.push(String::new());
-        }
-        visual_lines
-    })
+    if visual_lines.is_empty() {
+        visual_lines.push(String::new());
+    }
+    visual_lines
 }
 
 pub fn text_contents_draw(app: &mut App, frame: &mut Frame, area: Rect) {

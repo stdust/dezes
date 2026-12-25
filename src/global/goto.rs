@@ -25,6 +25,11 @@ impl App {
             self.hex_view.jump_history_forward.clear();
         }
 
+        if self.editor_view == AppView::Diff {
+            self.diff_goto_active_offset(offset);
+            return;
+        }
+
         if self.editor_view == AppView::Disasm {
             // In Disasm view, only update offset.
             // Page scrolling is handled by draw_disasm_view() which understands
@@ -87,16 +92,21 @@ impl App {
 
     pub fn jump_back(&mut self) {
         if let Some((prev_ofs, prev_view)) = self.hex_view.jump_history_back.pop() {
+            let safe_view = if prev_view == AppView::Diff && self.diff_view.is_none() {
+                AppView::Hex
+            } else {
+                prev_view
+            };
             let cur_ofs = self.hex_view.offset;
             let cur_view = self.editor_view;
             self.hex_view.jump_history_forward.push((cur_ofs, cur_view));
 
-            self.editor_view = prev_view;
+            self.editor_view = safe_view;
             self.goto_with_history(prev_ofs, false);
             // The jump can cross views, and `page_start` means different things in
             // each - see `App::align_page_for_view`.
             self.align_page_for_view();
-            App::log(self, format!("Jumped back (Ctrl+Left) to {:?} 0x{:X}", prev_view, prev_ofs));
+            App::log(self, format!("Jumped back (Ctrl+Left) to {:?} 0x{:X}", safe_view, prev_ofs));
         } else {
             crate::beep!();
         }
@@ -104,11 +114,16 @@ impl App {
 
     pub fn jump_forward(&mut self) {
         if let Some((next_ofs, next_view)) = self.hex_view.jump_history_forward.pop() {
+            let safe_view = if next_view == AppView::Diff && self.diff_view.is_none() {
+                AppView::Hex
+            } else {
+                next_view
+            };
             let cur_ofs = self.hex_view.offset;
             let cur_view = self.editor_view;
             self.hex_view.jump_history_back.push((cur_ofs, cur_view));
 
-            self.editor_view = next_view;
+            self.editor_view = safe_view;
             self.goto_with_history(next_ofs, false);
             self.align_page_for_view();
             App::log(self, format!("Jumped forward (Ctrl+Right) to {:?} 0x{:X}", next_view, next_ofs));

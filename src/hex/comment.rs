@@ -52,7 +52,7 @@ pub fn dialog_comment_draw(app: &mut App, frame: &mut Frame) {
     let mut area = center_widget(COMMENT_DIALOG_WIDTH, 3, frame.area());
     area.y = area.y.saturating_sub(4);
 
-    let addr = if app.hex_view.show_va {
+    let addr = if app.hex_view.show_va || app.editor_view == crate::editor::AppView::Disasm {
         app.get_va(app.hex_view.offset)
     } else {
         app.hex_view.offset as u64

@@ -32,7 +32,7 @@ fn format_label(dll: &str, name: &str, ordinal: u16) -> String {
         })
         .unwrap_or(dll);
 
-    if name.is_empty() {
+    if name.is_empty() || name.starts_with("ORDINAL ") {
         format!("{}.#{}", module, ordinal)
     } else {
         format!("{}.{}", module, name)
@@ -119,6 +119,13 @@ mod tests {
             "import {} is not keyed at image_base + slot rva",
             import.name
         );
+    }
+
+    #[test]
+    fn ordinal_import_name_is_formatted_as_hash_ordinal() {
+        assert_eq!(format_label("WS2_32.dll", "ORDINAL 115", 115), "WS2_32.#115");
+        assert_eq!(format_label("WS2_32.dll", "", 42), "WS2_32.#42");
+        assert_eq!(format_label("kernel32.dll", "ExitProcess", 0), "kernel32.ExitProcess");
     }
 }
 

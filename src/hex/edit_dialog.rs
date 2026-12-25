@@ -194,10 +194,7 @@ impl EditDialog {
                 }
             }
             EditDialogFocus::Hex => {
-                let raw_hex: String = self.input_hex.value()
-                    .chars()
-                    .filter(|c| c.is_ascii_hexdigit())
-                    .collect();
+                let raw_hex = extract_hex_digits(self.input_hex.value());
 
                 if raw_hex.is_empty() {
                     self.clear_except(EditDialogFocus::Hex);
@@ -243,6 +240,20 @@ impl EditDialog {
     pub fn get_bytes(&self) -> &[u8] {
         &self.cached_bytes
     }
+}
+
+/// Extracts ASCII hex digits from `raw`, stripping per-token `0x`/`0X` prefixes
+/// so pasting or typing `"0x4D 0x5A"` decodes as `4D5A` instead of `04D05A`.
+pub(crate) fn extract_hex_digits(raw: &str) -> String {
+    let mut digits = String::new();
+    for token in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let t = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        digits.extend(t.chars().filter(|c| c.is_ascii_hexdigit()));
+    }
+    digits
 }
 
 /// Encodes `text` literally into bytes using `enc`, without interpreting `\` as an escape prefix.
@@ -628,20 +639,34 @@ pub fn dialog_edit_events(app: &mut App, event: &Event) -> Result<bool> {
                         if app.hex_view.edit_dialog.selection_anchor.is_some() {
                             app.hex_view.edit_dialog.delete_selection();
                         }
+                        const MAX_PASTE_CHARS: usize = 4096;
                         let focus = app.hex_view.edit_dialog.focus;
-                        if focus == EditDialogFocus::Hex {
-                            let clean: String = pasted_text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-                            for c in clean.chars() {
-                                app.hex_view.edit_dialog.active_input_mut().handle(tui_input::InputRequest::InsertChar(c));
-                            }
+                        let clean: String = if focus == EditDialogFocus::Hex {
+                            extract_hex_digits(&pasted_text)
+                                .chars()
+                                .take(MAX_PASTE_CHARS)
+                                .collect()
                         } else {
-                            let clean = pasted_text
+                            pasted_text
                                 .replace("\r\n", " ")
-                                .replace(['\r', '\n', '\t'], " ");
-                            for c in clean.chars() {
-                                app.hex_view.edit_dialog.active_input_mut().handle(tui_input::InputRequest::InsertChar(c));
-                            }
-                        }
+                                .replace(['\r', '\n', '\t'], " ")
+                                .chars()
+                                .take(MAX_PASTE_CHARS)
+                                .collect()
+                        };
+
+                        let (new_val, new_cur) = {
+                            let inp = app.hex_view.edit_dialog.active_input_mut();
+                            let old = inp.value();
+                            let cur = inp.cursor();
+                            let byte_pos = old.char_indices().nth(cur).map(|(i, _)| i).unwrap_or(old.len());
+                            let (before, after) = old.split_at(byte_pos);
+                            let val = format!("{}{}{}", before, clean, after);
+                            let c_len = cur + clean.chars().count();
+                            (val, c_len)
+                        };
+                        *app.hex_view.edit_dialog.active_input_mut() = tui_input::Input::new(new_val).with_cursor(new_cur);
+
                         app.hex_view.edit_dialog.sync_from_focus();
                     }
                     return Ok(false);
@@ -663,12 +688,11 @@ pub fn dialog_edit_events(app: &mut App, event: &Event) -> Result<bool> {
             }
             KeyCode::Char(_)
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && app.hex_view.edit_dialog.selection_anchor.is_some() =>
             {
                 // If typing a character while text is selected, delete selection first
-                if app.hex_view.edit_dialog.selection_anchor.is_some() {
-                    app.hex_view.edit_dialog.delete_selection();
-                }
+                app.hex_view.edit_dialog.delete_selection();
             }
             _ => {}
         }
@@ -739,10 +763,12 @@ mod tests {
 
     #[test]
     fn test_unicode_le_asdf_displays_dots_in_utf8_and_ansi() {
-        let mut dialog = EditDialog::default();
+        let mut dialog = EditDialog {
+            focus: EditDialogFocus::Utf16Le,
+            input_utf16le: Input::new("asdf".to_string()),
+            ..EditDialog::default()
+        };
         dialog.set_enc1(encoding_rs::EUC_KR);
-        dialog.focus = EditDialogFocus::Utf16Le;
-        dialog.input_utf16le = Input::new("asdf".to_string());
         dialog.sync_from_focus();
 
         assert_eq!(dialog.input_hex.value(), "6100730064006600");
@@ -752,9 +778,11 @@ mod tests {
 
     #[test]
     fn test_edit_dialog_sync_utf8_to_hex() {
-        let mut dialog = EditDialog::default();
-        dialog.focus = EditDialogFocus::Utf8;
-        dialog.input_utf8 = Input::new(r"[SYSTEM\NOTE]".to_string());
+        let mut dialog = EditDialog {
+            focus: EditDialogFocus::Utf8,
+            input_utf8: Input::new(r"[SYSTEM\NOTE]".to_string()),
+            ..EditDialog::default()
+        };
         dialog.sync_from_focus();
 
         assert_eq!(dialog.input_hex.value(), "5B53595354454D5C4E4F54455D");
@@ -764,9 +792,11 @@ mod tests {
 
     #[test]
     fn test_edit_dialog_sync_hex_to_utf8() {
-        let mut dialog = EditDialog::default();
-        dialog.focus = EditDialogFocus::Hex;
-        dialog.input_hex = Input::new("0A0A5B53595354454D204E4F5445".to_string());
+        let mut dialog = EditDialog {
+            focus: EditDialogFocus::Hex,
+            input_hex: Input::new("0A0A5B53595354454D204E4F5445".to_string()),
+            ..EditDialog::default()
+        };
         dialog.sync_from_focus();
 
         assert_eq!(dialog.input_utf8.value(), "..[SYSTEM NOTE");
@@ -778,9 +808,11 @@ mod tests {
 
     #[test]
     fn test_edit_dialog_history_navigation_and_sync() {
-        let mut dialog = EditDialog::default();
-        dialog.focus = EditDialogFocus::Utf8;
-        dialog.input_utf8 = Input::new("DraftInput".to_string());
+        let mut dialog = EditDialog {
+            focus: EditDialogFocus::Utf8,
+            input_utf8: Input::new("DraftInput".to_string()),
+            ..EditDialog::default()
+        };
         dialog.sync_from_focus();
 
         // Push two previous edit entries
@@ -892,5 +924,12 @@ mod tests {
         let _ = dialog_edit_events(&mut app, &ctrl_down);
         assert_eq!(app.hex_view.edit_dialog.focus, EditDialogFocus::Enc1);
         assert_eq!(app.hex_view.edit_dialog.input_enc1.value(), "");
+    }
+
+    #[test]
+    fn hex_0x_prefix_is_stripped_per_token() {
+        assert_eq!(extract_hex_digits("0x4D 0x5A"), "4D5A");
+        assert_eq!(extract_hex_digits("0X90, 0xCC; 0xC3"), "90CCC3");
+        assert_eq!(extract_hex_digits("4d 5a"), "4d5a");
     }
 }

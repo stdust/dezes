@@ -76,6 +76,45 @@ pub fn code_sections(app: &App, buffer_len: usize) -> Vec<CodeSection> {
                 va: image_base.wrapping_add(sec.virtual_address as u64),
             });
         }
+    } else if let Some(elf) = app.header_view.elf.as_ref() {
+        let delta = app.rebase_delta();
+        for sh in &elf.sections {
+            if sh.sh_flags & (goblin::elf::section_header::SHF_EXECINSTR as u64) == 0
+                || sh.sh_size == 0
+            {
+                continue;
+            }
+            let start = sh.sh_offset as usize;
+            let end = start.saturating_add(sh.sh_size as usize).min(buffer_len);
+            if start >= buffer_len || start >= end {
+                continue;
+            }
+            sections.push(CodeSection {
+                start,
+                end,
+                va: sh.sh_addr.wrapping_add_signed(delta),
+            });
+        }
+        if sections.is_empty() {
+            for ph in &elf.phdrs {
+                if ph.p_type != goblin::elf::program_header::PT_LOAD
+                    || ph.p_flags & goblin::elf::program_header::PF_X == 0
+                    || ph.p_filesz == 0
+                {
+                    continue;
+                }
+                let start = ph.p_offset as usize;
+                let end = start.saturating_add(ph.p_filesz as usize).min(buffer_len);
+                if start >= buffer_len || start >= end {
+                    continue;
+                }
+                sections.push(CodeSection {
+                    start,
+                    end,
+                    va: ph.p_vaddr.wrapping_add_signed(delta),
+                });
+            }
+        }
     }
 
     if sections.is_empty() && buffer_len > 0 {
@@ -119,29 +158,71 @@ const EXECUTE_FLAG: u32 = 0x2000_0000;
 pub fn data_sections(app: &App, buffer_len: usize) -> Vec<CodeSection> {
     let mut sections = Vec::new();
 
-    let Some(pe) = app.header_view.pe.as_ref() else {
-        return sections;
-    };
-    let image_base = app.get_image_base();
+    if let Some(pe) = app.header_view.pe.as_ref() {
+        let image_base = app.get_image_base();
 
-    for sec in &pe.sections {
-        if sec.characteristics & EXECUTE_FLAG != 0 {
-            continue;
+        for sec in &pe.sections {
+            if sec.characteristics & EXECUTE_FLAG != 0 {
+                continue;
+            }
+            let name = sec.name().unwrap_or("");
+            if name == ".reloc" {
+                continue;
+            }
+            let start = sec.pointer_to_raw_data as usize;
+            let end = (start.saturating_add(sec.size_of_raw_data as usize)).min(buffer_len);
+            if start >= buffer_len || start >= end {
+                continue;
+            }
+            sections.push(CodeSection {
+                start,
+                end,
+                va: image_base.wrapping_add(sec.virtual_address as u64),
+            });
         }
-        let name = sec.name().unwrap_or("");
-        if name == ".reloc" {
-            continue;
+    } else if let Some(elf) = app.header_view.elf.as_ref() {
+        let delta = app.rebase_delta();
+        for sh in &elf.sections {
+            if sh.sh_type != goblin::elf::section_header::SHT_PROGBITS
+                || sh.sh_flags & (goblin::elf::section_header::SHF_ALLOC as u64) == 0
+                || sh.sh_flags & (goblin::elf::section_header::SHF_EXECINSTR as u64) != 0
+                || sh.sh_size == 0
+            {
+                continue;
+            }
+            let start = sh.sh_offset as usize;
+            let end = start.saturating_add(sh.sh_size as usize).min(buffer_len);
+            if start >= buffer_len || start >= end {
+                continue;
+            }
+            sections.push(CodeSection {
+                start,
+                end,
+                va: sh.sh_addr.wrapping_add_signed(delta),
+            });
         }
-        let start = sec.pointer_to_raw_data as usize;
-        let end = (start.saturating_add(sec.size_of_raw_data as usize)).min(buffer_len);
-        if start >= buffer_len || start >= end {
-            continue;
+        if sections.is_empty() {
+            for ph in &elf.phdrs {
+                if ph.p_type != goblin::elf::program_header::PT_LOAD
+                    || ph.p_flags & goblin::elf::program_header::PF_X != 0
+                    || ph.p_filesz == 0
+                {
+                    continue;
+                }
+                let start = ph.p_offset as usize;
+                let end = start.saturating_add(ph.p_filesz as usize).min(buffer_len);
+                if start >= buffer_len || start >= end {
+                    continue;
+                }
+                sections.push(CodeSection {
+                    start,
+                    end,
+                    va: ph.p_vaddr.wrapping_add_signed(delta),
+                });
+            }
         }
-        sections.push(CodeSection {
-            start,
-            end,
-            va: image_base.wrapping_add(sec.virtual_address as u64),
-        });
+    } else {
+        return sections;
     }
 
     sections.sort_unstable_by_key(|s| s.start);
@@ -172,6 +253,23 @@ pub fn xref_sections(app: &App, buffer_len: usize) -> Vec<CodeSection> {
                 start,
                 end,
                 va: image_base.wrapping_add(sec.virtual_address as u64),
+            });
+        }
+    } else if let Some(elf) = app.header_view.elf.as_ref() {
+        let delta = app.rebase_delta();
+        for ph in &elf.phdrs {
+            if ph.p_type != goblin::elf::program_header::PT_LOAD || ph.p_filesz == 0 {
+                continue;
+            }
+            let start = ph.p_offset as usize;
+            let end = start.saturating_add(ph.p_filesz as usize).min(buffer_len);
+            if start >= buffer_len || start >= end {
+                continue;
+            }
+            sections.push(CodeSection {
+                start,
+                end,
+                va: ph.p_vaddr.wrapping_add_signed(delta),
             });
         }
     }

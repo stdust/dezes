@@ -99,11 +99,7 @@ impl FindDialog {
                     self.input_utf16le = Input::default();
                     return;
                 }
-                let mut digits = String::new();
-                for token in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
-                    let t = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")).unwrap_or(token);
-                    digits.extend(t.chars().filter(|c| c.is_ascii_hexdigit()));
-                }
+                let digits = crate::hex::edit_dialog::extract_hex_digits(&raw);
                 let even = digits.len() - (digits.len() % 2);
                 hex::decode(&digits[..even]).unwrap_or_default()
             }
@@ -230,28 +226,42 @@ pub fn dialog_find_events(app: &mut App, event: &Event) -> Result<bool> {
         // Ctrl+V paste handling (single-line normalized)
         if (key.code == KeyCode::Char('v') || key.code == KeyCode::Char('V'))
             && key.modifiers.contains(KeyModifiers::CONTROL)
+            && let Ok(clipboard) = app.clipboard.as_mut()
+            && let Ok(pasted_text) = clipboard.get_text()
         {
-            if let Ok(clipboard) = app.clipboard.as_mut()
-                && let Ok(pasted_text) = clipboard.get_text()
-            {
-                let clean = pasted_text
+            const MAX_PASTE_CHARS: usize = 4096;
+            let clean: String = if app.hex_view.find_dialog.focus == EditDialogFocus::Hex {
+                pasted_text
                     .replace("\r\n", " ")
-                    .replace(['\r', '\n', '\t'], " ");
-                if app.hex_view.find_dialog.focus == EditDialogFocus::Hex {
-                    for c in clean.chars() {
-                        if c.is_ascii_hexdigit() || c == 'x' || c == 'X' || c == ' ' || c == '?' {
-                            app.hex_view.find_dialog.active_input_mut().handle(tui_input::InputRequest::InsertChar(c));
-                        }
-                    }
-                } else {
-                    for c in clean.chars() {
-                        app.hex_view.find_dialog.active_input_mut().handle(tui_input::InputRequest::InsertChar(c));
-                    }
-                }
-                let enc1 = app.text_view.table;
-                app.hex_view.find_dialog.sync_from_focus(enc1);
-                return Ok(false);
-            }
+                    .replace(['\r', '\n', '\t', ','], " ")
+                    .chars()
+                    .filter(|&c| c.is_ascii_hexdigit() || c == 'x' || c == 'X' || c == ' ' || c == '?')
+                    .take(MAX_PASTE_CHARS)
+                    .collect()
+            } else {
+                pasted_text
+                    .replace("\r\n", " ")
+                    .replace(['\r', '\n', '\t'], " ")
+                    .chars()
+                    .take(MAX_PASTE_CHARS)
+                    .collect()
+            };
+
+            let (new_val, new_cur) = {
+                let inp = app.hex_view.find_dialog.active_input_mut();
+                let old = inp.value();
+                let cur = inp.cursor();
+                let byte_pos = old.char_indices().nth(cur).map(|(i, _)| i).unwrap_or(old.len());
+                let (before, after) = old.split_at(byte_pos);
+                let val = format!("{}{}{}", before, clean, after);
+                let c_len = cur + clean.chars().count();
+                (val, c_len)
+            };
+            *app.hex_view.find_dialog.active_input_mut() = tui_input::Input::new(new_val).with_cursor(new_cur);
+
+            let enc1 = app.text_view.table;
+            app.hex_view.find_dialog.sync_from_focus(enc1);
+            return Ok(false);
         }
 
         // Ctrl+H in Find dialog (Ctrl+B) -> Switch to Replace dialog (Ctrl+H)
@@ -610,8 +620,10 @@ mod sync_tests {
     use super::*;
 
     fn dialog_with(focus: EditDialogFocus, value: &str) -> FindDialog {
-        let mut dialog = FindDialog::default();
-        dialog.focus = focus;
+        let mut dialog = FindDialog {
+            focus,
+            ..FindDialog::default()
+        };
         match focus {
             EditDialogFocus::Enc1 => dialog.input_enc1 = Input::new(value.to_string()),
             EditDialogFocus::Utf8 => dialog.input_utf8 = Input::new(value.to_string()),
@@ -669,9 +681,11 @@ mod sync_tests {
 
     #[test]
     fn test_find_dialog_history_navigation_and_sync() {
-        let mut dialog = FindDialog::default();
-        dialog.focus = EditDialogFocus::Utf8;
-        dialog.input_utf8 = Input::new("DraftPattern".to_string());
+        let mut dialog = FindDialog {
+            focus: EditDialogFocus::Utf8,
+            input_utf8: Input::new("DraftPattern".to_string()),
+            ..FindDialog::default()
+        };
         dialog.sync_from_focus(encoding_rs::UTF_8);
 
         // Push two search history items

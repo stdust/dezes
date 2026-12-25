@@ -42,6 +42,8 @@ pub enum HintPage {
     Ctrl,
     /// Everything on Alt.
     Alt,
+    /// Everything on Shift (shown in Disassembly view only).
+    Shift,
 }
 
 /// One slot on the line.
@@ -119,6 +121,7 @@ pub fn held_page() -> HintPage {
         fn GetAsyncKeyState(vKey: i32) -> i16;
     }
 
+    const VK_SHIFT: i32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
     const VK_MENU: i32 = 0x12; // Alt
     const DOWN: u16 = 0x8000;
@@ -131,6 +134,9 @@ pub fn held_page() -> HintPage {
         }
         if (GetAsyncKeyState(VK_CONTROL) as u16) & DOWN != 0 {
             return HintPage::Ctrl;
+        }
+        if (GetAsyncKeyState(VK_SHIFT) as u16) & DOWN != 0 {
+            return HintPage::Shift;
         }
     }
     HintPage::Plain
@@ -157,7 +163,7 @@ pub fn should_show(app: &App) -> bool {
     if app.dialog_renderer.is_some() {
         return false;
     }
-    if app.editor_view == AppView::Hex
+    if matches!(app.editor_view, AppView::Hex | AppView::Diff)
         && app.state == UIState::Normal
         && app.hex_view.comments.contains_key(&app.hex_view.offset)
     {
@@ -171,10 +177,43 @@ pub fn should_show(app: &App) -> bool {
 
 /// Hints for the current view, mode and held modifier.
 fn hints_for(app: &App, page: HintPage) -> Vec<Hint> {
+    if app.editor_view == AppView::Diff {
+        return match page {
+            HintPage::Ctrl => vec![
+                ro("↑↓←→", M::DiffBotScroll),
+                ro("U", M::DiffSwap),
+                ro("[", M::DiffCloseTop),
+                ro("]", M::DiffCloseBot),
+                rw("S", M::Save),
+                ro("C", M::Copy),
+                rw("E", M::Data),
+                ro("G", M::Goto),
+                ro("B", M::Find),
+                rw("K", M::Modify),
+                rw("H", M::Replace),
+                ro("P", M::Patches),
+                rw("Z", M::Undo),
+                rw("Y", M::Redo),
+            ],
+            HintPage::Alt => vec![
+                ro("↑↓←→", M::DiffTopScroll),
+                ro("E", M::Encoding),
+                ro("Shift+E", M::Encoding2),
+                ro("H", M::Highlight),
+                ro("M", M::Color),
+                ro("N", M::Names),
+                ro("B", M::Bookmarks),
+                rw("F3", M::RevertByte),
+                ro("L", M::Log),
+            ],
+            HintPage::Plain | HintPage::Shift => plain_hints(app),
+        };
+    }
+
     match page {
         HintPage::Ctrl => vec![
             ro("C", M::Copy),
-            rw("D", M::Bookmarks),
+            rw("S", M::Save),
             rw("E", M::Data),
             ro("G", M::Goto),
             ro("B", M::Find),
@@ -186,6 +225,7 @@ fn hints_for(app: &App, page: HintPage) -> Vec<Hint> {
             rw("Z", M::Undo),
             rw("Y", M::Redo),
             ro("O", M::Open),
+            ro("F9", M::Compare),
         ],
         HintPage::Alt => vec![
             ro("B", M::Bookmarks),
@@ -200,6 +240,19 @@ fn hints_for(app: &App, page: HintPage) -> Vec<Hint> {
             ro("F6", M::ImageBase),
             ro("F7", M::DecodeWidth),
         ],
+        HintPage::Shift => {
+            if app.editor_view == AppView::Disasm {
+                vec![
+                    ro("C", M::CopyHex),
+                    ro("P", M::CopyPattern),
+                    ro("↑↓", M::Select),
+                    ro("F3", M::PrevMatch),
+                    ro("Tab", M::HexView),
+                ]
+            } else {
+                plain_hints(app)
+            }
+        }
         HintPage::Plain => plain_hints(app),
     }
 }
@@ -293,6 +346,28 @@ fn plain_hints(app: &App) -> Vec<Hint> {
             ro("F10", M::About),
             ro_short("F12", M::SaveQuit, M::Save),
         ],
+        AppView::Diff => vec![
+            ro("F1", M::Help),
+            rw("F2", M::Edit),
+            ro("F3", M::DiffNext),
+            ro("S-F3", M::DiffPrev),
+            ro("Tab", M::DiffFocus),
+            ro("^U", M::DiffSwap),
+            rw("^S", M::Save),
+            ro("F8", M::Reload),
+            ro_short("F12", M::SaveQuit, M::Save),
+        ],
+    }
+}
+
+/// Resolves the held modifier page for the current view.
+/// The Shift page only activates in Disassembly view so Hex view keeps its
+/// plain/selection hints intact while holding Shift for Shift+Arrows.
+pub fn effective_page(app: &App, held: HintPage) -> HintPage {
+    if held == HintPage::Shift && app.editor_view != AppView::Disasm {
+        HintPage::Plain
+    } else {
+        held
     }
 }
 
@@ -302,6 +377,7 @@ fn page_prefix(page: HintPage) -> Option<&'static str> {
     match page {
         HintPage::Ctrl => Some("Ctrl"),
         HintPage::Alt => Some("Alt"),
+        HintPage::Shift => Some("Shift"),
         HintPage::Plain => None,
     }
 }
@@ -313,7 +389,8 @@ pub fn hint_bar_draw(app: &mut App, frame: &mut Frame, area: Rect) {
         return;
     }
 
-    let (spans, _used) = build_line(app, held_page(), area.width as usize);
+    let page = effective_page(app, held_page());
+    let (spans, _used) = build_line(app, page, area.width as usize);
 
     frame.render_widget(Clear, area);
     frame.render_widget(
@@ -634,5 +711,52 @@ mod hint_bar_render_tests {
 
         let (zh, _) = line_text(&app_for(Lang::Zh), 120);
         assert!(zh.contains("F1 帮助"), "got: {:?}", zh);
+    }
+
+    #[test]
+    fn disasm_shift_page_shows_hex_and_pattern_copy_and_fits_all_languages() {
+        let mut disasm_app = app_for(Lang::En);
+        disasm_app.editor_view = AppView::Disasm;
+        assert_eq!(effective_page(&disasm_app, HintPage::Shift), HintPage::Shift);
+
+        let hex_app = app_for(Lang::En);
+        assert_eq!(effective_page(&hex_app, HintPage::Shift), HintPage::Plain);
+
+        for lang in Lang::ALL {
+            disasm_app.config.lang = lang;
+            for width in [68usize, 80, 100, 120] {
+                let (spans, used) = build_line(&disasm_app, HintPage::Shift, width);
+                let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+                assert!(
+                    text.starts_with("Shift: "),
+                    "{} at {} missing Shift prefix: {:?}",
+                    lang.name(),
+                    width,
+                    text
+                );
+                assert!(
+                    text.contains("C ") && text.contains("P "),
+                    "{} at {} missing C/P copy hints: {:?}",
+                    lang.name(),
+                    width,
+                    text
+                );
+                assert_eq!(
+                    used,
+                    UnicodeWidthStr::width(text.as_str()),
+                    "{} at {}: budget and text disagree",
+                    lang.name(),
+                    width
+                );
+                assert!(
+                    used <= width,
+                    "{} at {} columns needs {}: {:?}",
+                    lang.name(),
+                    width,
+                    used,
+                    text
+                );
+            }
+        }
     }
 }

@@ -46,39 +46,37 @@ pub fn align_up(value: u64, align: u64) -> u64 {
     if align <= 1 {
         return value;
     }
-    value.div_ceil(align) * align
+    value.div_ceil(align).saturating_mul(align)
 }
 
 fn write_u16(app: &mut App, offset: usize, value: u16) {
-    for (i, b) in value.to_le_bytes().iter().enumerate() {
-        let ofs = offset + i;
-        if ofs < app.file_info.buffer_len() {
-            crate::hex::edit::record_edit(app, ofs, *b);
-        }
-    }
+    let bytes = value.to_le_bytes();
+    write_bytes(app, offset, &bytes);
 }
 
 fn write_u32(app: &mut App, offset: usize, value: u32) {
-    for (i, b) in value.to_le_bytes().iter().enumerate() {
-        let ofs = offset + i;
-        if ofs < app.file_info.buffer_len() {
-            crate::hex::edit::record_edit(app, ofs, *b);
-        }
-    }
+    let bytes = value.to_le_bytes();
+    write_bytes(app, offset, &bytes);
 }
 
 fn write_bytes(app: &mut App, offset: usize, bytes: &[u8]) {
+    let Some(end) = offset.checked_add(bytes.len()) else {
+        return;
+    };
+    if end > app.file_info.buffer_len() {
+        return;
+    }
     for (i, b) in bytes.iter().enumerate() {
-        let ofs = offset + i;
-        if ofs < app.file_info.buffer_len() {
-            crate::hex::edit::record_edit(app, ofs, *b);
-        }
+        crate::hex::edit::record_edit(app, offset + i, *b);
     }
 }
 
 fn section_header_offset(pe: &Pe, section_index: usize) -> usize {
     let pe_ptr = pe.dos_header.pe_pointer as usize;
-    pe_ptr + opt::OFFSET_FROM_PE + pe.coff_header.size_of_optional_header as usize + section_index * field::ENTRY_SIZE
+    pe_ptr
+        .saturating_add(opt::OFFSET_FROM_PE)
+        .saturating_add(pe.coff_header.size_of_optional_header as usize)
+        .saturating_add(section_index.saturating_mul(field::ENTRY_SIZE))
 }
 
 pub fn align_offset_to_va(app: &mut App) {
@@ -130,15 +128,26 @@ pub fn remove_aslr(app: &mut App) {
         return;
     };
 
-    if pe.optional_header.is_none() {
+    if pe.optional_header.is_none()
+        || (pe.coff_header.size_of_optional_header as usize) < opt::DLL_CHARACTERISTICS + 2
+    {
         let msg = crate::i18n::M::ErrNoOptionalHeader.tr(app.config.lang).to_string();
         app.header_view.tools_last_message = Some(msg.clone());
         app.error(msg);
         return;
     }
 
-    let opt_off = pe.dos_header.pe_pointer as usize + opt::OFFSET_FROM_PE;
-    let dll_char_off = opt_off + opt::DLL_CHARACTERISTICS;
+    let opt_off = (pe.dos_header.pe_pointer as usize).saturating_add(opt::OFFSET_FROM_PE);
+    let dll_char_off = opt_off.saturating_add(opt::DLL_CHARACTERISTICS);
+    if dll_char_off
+        .checked_add(2)
+        .is_none_or(|end| end > app.file_info.buffer_len())
+    {
+        let msg = crate::i18n::M::ErrNoOptionalHeader.tr(app.config.lang).to_string();
+        app.header_view.tools_last_message = Some(msg.clone());
+        app.error(msg);
+        return;
+    }
 
     let b0 = crate::hex::edit::displayed_byte(app, dll_char_off);
     let b1 = crate::hex::edit::displayed_byte(app, dll_char_off + 1);
@@ -227,13 +236,25 @@ pub fn add_new_section(app: &mut App, requested_size: u32) -> std::result::Resul
             ));
         }
 
-        let (prev_va_end, prev_raw_end) = match pe.sections.last() {
-            Some(last) => (
-                last.virtual_address as u64 + (last.virtual_size as u64).max(last.size_of_raw_data as u64),
-                last.pointer_to_raw_data as u64 + last.size_of_raw_data as u64,
-            ),
-            None => (size_of_headers, size_of_headers),
-        };
+        let prev_va_end = pe
+            .sections
+            .iter()
+            .map(|s| {
+                let span = (s.virtual_size as u64).max(s.size_of_raw_data as u64);
+                let effective_span = if span == 0 { section_alignment } else { span };
+                (s.virtual_address as u64).saturating_add(effective_span)
+            })
+            .max()
+            .unwrap_or(size_of_headers)
+            .max(size_of_headers);
+
+        let prev_raw_end = pe
+            .sections
+            .iter()
+            .map(|s| (s.pointer_to_raw_data as u64).saturating_add(s.size_of_raw_data as u64))
+            .max()
+            .unwrap_or(size_of_headers)
+            .max(size_of_headers);
 
         let new_va = align_up(prev_va_end, section_alignment);
         let raw_size = align_up(requested_size as u64, file_alignment);
@@ -242,9 +263,10 @@ pub fn add_new_section(app: &mut App, requested_size: u32) -> std::result::Resul
         let new_raw_offset = align_up(prev_raw_end.max(current_len), file_alignment);
 
         let new_size_of_image =
-            align_up((new_va + raw_size.max(requested_size as u64)).max(size_of_image), section_alignment);
+            align_up(new_va.saturating_add(raw_size.max(requested_size as u64)).max(size_of_image), section_alignment);
 
-        if new_va > u32::MAX as u64
+        if pe.coff_header.number_of_sections.checked_add(1).is_none()
+            || new_va > u32::MAX as u64
             || new_raw_offset > u32::MAX as u64
             || raw_size > u32::MAX as u64
             || new_size_of_image > u32::MAX as u64
@@ -312,6 +334,7 @@ pub fn add_new_section(app: &mut App, requested_size: u32) -> std::result::Resul
     app.header_view.tools_last_message = Some(msg);
 
     app.update_file_headers();
+    app.bump_file_generation();
     Ok(())
 }
 
@@ -375,7 +398,7 @@ pub fn draw_section_size_dialog(app: &mut App, frame: &mut Frame) {
     frame.render_widget(paragraph, dialog_area);
 
     let text_row = if app.header_view.section_size_dialog.error_message.is_some() { 2 } else { 1 };
-    let cursor_x = dialog_area.x + 1 + app.header_view.section_size_dialog.input.cursor() as u16;
+    let cursor_x = dialog_area.x + 1 + app.header_view.section_size_dialog.input.visual_cursor() as u16;
     let cursor_y = dialog_area.y + text_row;
     if cursor_x < dialog_area.x + dialog_area.width.saturating_sub(1) {
         frame.set_cursor_position((cursor_x, cursor_y));
@@ -477,6 +500,8 @@ pub fn delete_last_section(app: &mut App) -> std::result::Result<(), String> {
         last_name,
         last_raw_offset,
         last_raw_size,
+        max_remaining_raw_end,
+        size_of_headers,
         last_idx,
         nsections,
     ) = {
@@ -503,30 +528,41 @@ pub fn delete_last_section(app: &mut App) -> std::result::Result<(), String> {
         let last_raw_size = last_sec.size_of_raw_data as usize;
 
         let sec_hdr_off = section_header_offset(pe, last_idx);
-        let coff_off = pe.dos_header.pe_pointer as usize + pe_sig::SIZE;
+        let coff_off = (pe.dos_header.pe_pointer as usize).saturating_add(pe_sig::SIZE);
         let old_nsections = pe.coff_header.number_of_sections;
 
         let section_alignment = opt.windows_fields.section_alignment.max(1) as u64;
-        let opt_off = pe.dos_header.pe_pointer as usize + opt::OFFSET_FROM_PE;
+        let opt_off = (pe.dos_header.pe_pointer as usize).saturating_add(opt::OFFSET_FROM_PE);
+        let size_of_headers = opt.windows_fields.size_of_headers as usize;
 
         let remaining_sections = &pe.sections[..last_idx];
         let max_end_va = remaining_sections
             .iter()
-            .map(|s| s.virtual_address as u64 + (s.virtual_size as u64).max(s.size_of_raw_data as u64))
+            .map(|s| (s.virtual_address as u64).saturating_add((s.virtual_size as u64).max(s.size_of_raw_data as u64)))
             .max()
             .unwrap_or(opt.windows_fields.size_of_headers as u64);
+        let max_remaining_raw_end = remaining_sections
+            .iter()
+            .map(|s| (s.pointer_to_raw_data as usize).saturating_add(s.size_of_raw_data as usize))
+            .max()
+            .unwrap_or(size_of_headers);
 
         let new_size_of_image = align_up(max_end_va, section_alignment);
+        if u32::try_from(new_size_of_image).is_err() {
+            return Err(crate::i18n::M::ErrSectionTooBig.tr(lang).to_string());
+        }
 
         (
             sec_hdr_off,
             coff_off,
             old_nsections,
             opt_off,
-            new_size_of_image,
+            new_size_of_image as u32,
             last_name,
             last_raw_offset,
             last_raw_size,
+            max_remaining_raw_end,
+            size_of_headers,
             last_idx,
             nsections,
         )
@@ -539,13 +575,32 @@ pub fn delete_last_section(app: &mut App) -> std::result::Result<(), String> {
     write_u16(app, coff_off + coff::NUMBER_OF_SECTIONS, old_nsections.saturating_sub(1));
 
     // 3. Recalculate SizeOfImage based on remaining sections
-    write_u32(app, opt_off + opt::SIZE_OF_IMAGE, new_size_of_image as u32);
+    write_u32(app, opt_off + opt::SIZE_OF_IMAGE, new_size_of_image);
 
-    // 4. Truncate file if last section's raw data was at or near the physical EOF
+    // 4. Truncate file only if the last section's raw data is physically at/after
+    //    all remaining sections and headers, and reaches EOF.
     let buf_len = app.file_info.buffer_len();
-    if last_raw_offset > 0 && last_raw_offset + last_raw_size >= buf_len {
+    let safe_floor = max_remaining_raw_end.max(size_of_headers);
+    if last_raw_offset > 0
+        && last_raw_offset >= safe_floor
+        && last_raw_offset.saturating_add(last_raw_size) >= buf_len
+    {
         app.file_info.shrink_to(last_raw_offset);
         app.hex_view.changed_bytes.retain(|&k, _| k < last_raw_offset);
+        app.hex_view.disabled_bytes.retain(|&k, _| k < last_raw_offset);
+        app.hex_view.changed_history.retain(|&k| k < last_raw_offset);
+        app.hex_view.redo_history.retain(|&(k, _)| k < last_raw_offset);
+        app.hex_view.search.matches.retain(|&k| k < last_raw_offset);
+        if app.hex_view.nibble_pending.is_some_and(|o| o >= last_raw_offset) {
+            app.hex_view.nibble_pending = None;
+        }
+        if app.hex_view.shift_anchor.is_some_and(|o| o >= last_raw_offset) {
+            app.hex_view.shift_anchor = None;
+        }
+        let max_ofs = last_raw_offset.saturating_sub(1);
+        if app.hex_view.selection.start > max_ofs || app.hex_view.selection.end > max_ofs {
+            app.hex_view.selection.clear();
+        }
     }
 
     // 5. Adjust selection and refresh headers
@@ -557,6 +612,7 @@ pub fn delete_last_section(app: &mut App) -> std::result::Result<(), String> {
     }
 
     app.update_file_headers();
+    app.bump_file_generation();
 
     let max_offset = app.file_info.buffer_len().saturating_sub(1);
     if app.hex_view.offset > max_offset {
@@ -671,12 +727,12 @@ pub fn fix_size_of_image(app: &mut App) {
         let max_end_va = pe
             .sections
             .iter()
-            .map(|sec| sec.virtual_address as u64 + (sec.virtual_size as u64).max(sec.size_of_raw_data as u64))
+            .map(|sec| (sec.virtual_address as u64).saturating_add((sec.virtual_size as u64).max(sec.size_of_raw_data as u64)))
             .max()
             .unwrap_or(opt.windows_fields.size_of_headers as u64);
 
         let expected_size_of_image = align_up(max_end_va, section_alignment);
-        let opt_off = pe.dos_header.pe_pointer as usize + opt::OFFSET_FROM_PE;
+        let opt_off = (pe.dos_header.pe_pointer as usize).saturating_add(opt::OFFSET_FROM_PE);
         Some((opt_off, current_size_of_image, expected_size_of_image))
     })() else {
         let msg = crate::i18n::M::ErrNoPeHeaders.tr(app.config.lang).to_string();
@@ -692,7 +748,14 @@ pub fn fix_size_of_image(app: &mut App) {
         return;
     }
 
-    write_u32(app, opt_off + opt::SIZE_OF_IMAGE, expected_size_of_image as u32);
+    let Ok(expected_u32) = u32::try_from(expected_size_of_image) else {
+        let msg = crate::i18n::M::ErrSectionTooBig.tr(app.config.lang).to_string();
+        app.header_view.tools_last_message = Some(msg.clone());
+        app.error(msg);
+        return;
+    };
+
+    write_u32(app, opt_off + opt::SIZE_OF_IMAGE, expected_u32);
     app.update_file_headers();
 
     let msg = format!("Fixed SizeOfImage: 0x{:X} -> 0x{:X}", current_size_of_image, expected_size_of_image);
@@ -783,7 +846,7 @@ pub fn draw_dump_section_dialog(app: &mut App, frame: &mut Frame) {
     frame.render_widget(paragraph, dialog_area);
 
     let text_row = if app.header_view.dump_dialog.error_message.is_some() { 2 } else { 1 };
-    let cursor_x = dialog_area.x + 1 + app.header_view.dump_dialog.input.cursor() as u16;
+    let cursor_x = dialog_area.x + 1 + app.header_view.dump_dialog.input.visual_cursor() as u16;
     let cursor_y = dialog_area.y + text_row;
     if cursor_x < dialog_area.x + dialog_area.width.saturating_sub(1) {
         frame.set_cursor_position((cursor_x, cursor_y));

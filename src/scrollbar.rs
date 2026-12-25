@@ -133,6 +133,16 @@ pub fn draw_scrollbar(app: &App, frame: &mut Frame, area: Rect) {
                 (total, visible, current)
             }
         }
+        AppView::Diff => {
+            if let Some(diff) = app.diff_view.as_ref() {
+                let total = app.file_info.size.max(diff.other.file_info.size);
+                let visible = (diff.pane_rows.max(1) * bpl).min(total);
+                let current = diff.active_page_start.min(total);
+                (total, visible, current)
+            } else {
+                (0, 0, 0)
+            }
+        }
     };
 
     let (thumb_top, thumb_height) =
@@ -231,6 +241,7 @@ pub fn handle_mouse_click(app: &mut App, mouse_row: u16) {
                 app.header_view.detail_index = target.min(total.saturating_sub(1));
             }
         }
+        AppView::Diff => {}
     }
 }
 

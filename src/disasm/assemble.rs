@@ -225,12 +225,12 @@ fn parse_mem_operand(text: &str, is_64: bool, ip: u64, instr_len: usize) -> Opti
         } else {
             return None;
         };
-        let target = (ip as i64 + instr_len as i64).wrapping_add(displ);
+        let target = (ip.wrapping_add(instr_len as u64)).wrapping_add_signed(displ) as i64;
         return Some(iced_x86::MemoryOperand::with_base_displ(Register::RIP, target));
     }
 
     if let Some(addr) = parse_imm(inner) {
-        let addr_i64 = i64::try_from(addr).ok()?;
+        let addr_i64 = u64::try_from(addr).ok()? as i64;
         if is_64 {
             return Some(iced_x86::MemoryOperand::with_base_displ(Register::RIP, addr_i64));
         } else {
@@ -480,7 +480,7 @@ fn assemble_alu_op(
 
     // Case 2: Register to Immediate (e.g. sub rsp, 0x28, cmp eax, 1, test al, 0x80)
     let raw_imm = parse_imm(parts[1])?;
-    if size == RegSize::R64 && (raw_imm < -0x8000_0000 || raw_imm > 0x7FFF_FFFF) {
+    if size == RegSize::R64 && !(-0x8000_0000..=0x7FFF_FFFF).contains(&raw_imm) {
         return None;
     }
     let bits = match size {
@@ -490,7 +490,7 @@ fn assemble_alu_op(
     };
     if let Some(fitted) = fit_imm(raw_imm, bits) {
         let imm_val = fitted as i32;
-        let fits_i8 = fitted >= -128 && fitted <= 127;
+        let fits_i8 = (-128..=127).contains(&fitted);
 
         let code = match (op, size) {
             ("add", RegSize::R64) if fits_i8 => Code::Add_rm64_imm8,
@@ -564,7 +564,10 @@ pub fn parse_assemble_input(input: &str, bitness: u32, ip: u64) -> Option<Vec<u8
         return None;
     }
 
-    let single_clean = clean.trim_start_matches("0x").trim_start_matches("0X");
+    let single_clean = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+        .unwrap_or(clean);
     let has_0x = clean.starts_with("0x") || clean.starts_with("0X");
     let has_digit = single_clean.chars().any(|c| c.is_ascii_digit());
     if (has_0x || has_digit)
@@ -592,7 +595,10 @@ pub fn parse_assemble_input(input: &str, bitness: u32, ip: u64) -> Option<Vec<u8
 
     for tok in &hex_tokens {
         let is_0x = tok.starts_with("0x") || tok.starts_with("0X");
-        let tok_clean = tok.trim_start_matches("0x").trim_start_matches("0X");
+        let tok_clean = tok
+            .strip_prefix("0x")
+            .or_else(|| tok.strip_prefix("0X"))
+            .unwrap_or(tok);
         if is_0x || tok_clean.chars().any(|c| c.is_ascii_digit()) {
             any_digit_or_0x = true;
         }
@@ -621,7 +627,10 @@ pub fn parse_assemble_input(input: &str, bitness: u32, ip: u64) -> Option<Vec<u8
     let op = tokens[0];
 
     match op {
-        "nop" => return encode_instruction(&Instruction::with(Code::Nopd), bitness),
+        "nop" => {
+            let code = if bitness == 16 { Code::Nopw } else { Code::Nopd };
+            return encode_instruction(&Instruction::with(code), bitness);
+        }
         "ret" | "retn" => {
             let rest = lower[op.len()..].trim();
             if !rest.is_empty() {
@@ -703,12 +712,24 @@ pub fn parse_assemble_input(input: &str, bitness: u32, ip: u64) -> Option<Vec<u8
                     {
                         return Some(bytes);
                     }
-                } else if let Some(val) = parse_imm(target).and_then(|v| fit_imm(v, 32)) {
-                    let val = val as i32;
-                    if let Ok(instr) = Instruction::with1(if is_64 { Code::Pushq_imm32 } else { Code::Pushd_imm32 }, val)
-                        && let Some(bytes) = encode_instruction(&instr, bitness)
-                    {
-                        return Some(bytes);
+                } else if let Some(raw_val) = parse_imm(target) {
+                    if is_64 && !(i32::MIN as i128..=i32::MAX as i128).contains(&raw_val) {
+                        return None;
+                    }
+                    let push_bits = if bitness == 16 { 16 } else { 32 };
+                    if let Some(val) = fit_imm(raw_val, push_bits) {
+                        let (code, pushed) = if is_64 {
+                            (Code::Pushq_imm32, val as i32)
+                        } else if bitness == 16 {
+                            (Code::Push_imm16, val as i32)
+                        } else {
+                            (Code::Pushd_imm32, val as i32)
+                        };
+                        if let Ok(instr) = Instruction::with1(code, pushed)
+                            && let Some(bytes) = encode_instruction(&instr, bitness)
+                        {
+                            return Some(bytes);
+                        }
                     }
                 }
             }
@@ -830,7 +851,9 @@ pub fn parse_assemble_input(input: &str, bitness: u32, ip: u64) -> Option<Vec<u8
             if let Some(reg) = parse_reg(operand_clean) {
                 let code = match get_reg_size(reg) {
                     RegSize::R64 => Code::Call_rm64,
-                    _ => Code::Call_rm32,
+                    RegSize::R32 => Code::Call_rm32,
+                    RegSize::R16 => Code::Call_rm16,
+                    RegSize::R8 => return None,
                 };
                 if let Ok(instr) = Instruction::with1(code, reg)
                     && let Some(bytes) = encode_instruction_at(&instr, bitness, ip)
@@ -841,7 +864,13 @@ pub fn parse_assemble_input(input: &str, bitness: u32, ip: u64) -> Option<Vec<u8
 
             // 2. Memory operand: call [rax], call [rip+0x1000], call qword ptr [rip+0x1000]
             if lower_rest.contains('[') && lower_rest.contains(']') {
-                let code = if is_64 { Code::Call_rm64 } else { Code::Call_rm32 };
+                let code = if is_64 {
+                    Code::Call_rm64
+                } else if bitness == 16 {
+                    Code::Call_rm16
+                } else {
+                    Code::Call_rm32
+                };
                 if let Some(bytes) = encode_mem_op1(code, lower_rest, is_64, bitness, ip) {
                     return Some(bytes);
                 }
@@ -880,7 +909,9 @@ pub fn parse_assemble_input(input: &str, bitness: u32, ip: u64) -> Option<Vec<u8
             if let Some(reg) = parse_reg(operand_clean) {
                 let code = match get_reg_size(reg) {
                     RegSize::R64 => Code::Jmp_rm64,
-                    _ => Code::Jmp_rm32,
+                    RegSize::R32 => Code::Jmp_rm32,
+                    RegSize::R16 => Code::Jmp_rm16,
+                    RegSize::R8 => return None,
                 };
                 if let Ok(instr) = Instruction::with1(code, reg)
                     && let Some(bytes) = encode_instruction_at(&instr, bitness, ip)
@@ -891,7 +922,13 @@ pub fn parse_assemble_input(input: &str, bitness: u32, ip: u64) -> Option<Vec<u8
 
             // 2. Memory operand: jmp [rax], jmp [rip+0x1000], jmp qword ptr [rip+0x1000]
             if operand_clean.contains('[') && operand_clean.contains(']') {
-                let code = if is_64 { Code::Jmp_rm64 } else { Code::Jmp_rm32 };
+                let code = if is_64 {
+                    Code::Jmp_rm64
+                } else if bitness == 16 {
+                    Code::Jmp_rm16
+                } else {
+                    Code::Jmp_rm32
+                };
                 if let Some(bytes) = encode_mem_op1(code, operand_clean, is_64, bitness, ip) {
                     return Some(bytes);
                 }
@@ -1126,7 +1163,12 @@ pub fn dialog_assemble_events(app: &mut App, event: &Event) -> Result<bool> {
             return Ok(false);
         }
 
-        if is_shift {
+        if is_shift
+            && matches!(
+                key.code,
+                KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+            )
+        {
             let cursor = app.assemble_input.cursor();
             let val_char_len = app.assemble_input.value().chars().count();
             app.assemble_selection_anchor.get_or_insert(cursor);
@@ -1436,6 +1478,13 @@ mod assemble_tests {
         assert_eq!(parse_assemble_input("909090", 64, 0), Some(vec![0x90, 0x90, 0x90]));
         assert_eq!(parse_assemble_input("31 c0", 64, 0), Some(vec![0x31, 0xc0]));
     }
+
+    #[test]
+    fn nop_encodes_single_byte_in_all_modes() {
+        assert_eq!(parse_assemble_input("nop", 16, 0), Some(vec![0x90]));
+        assert_eq!(parse_assemble_input("nop", 32, 0), Some(vec![0x90]));
+        assert_eq!(parse_assemble_input("nop", 64, 0), Some(vec![0x90]));
+    }
 }
 
 #[cfg(test)]
@@ -1666,6 +1715,10 @@ mod patch_padding_tests {
         let bytes_lea = parse_assemble_input("lea rax, [rip + 0x20]", bitness, ip).expect("lea rax, [rip+0x20]");
         assert_eq!(bytes_lea.len(), 7);
         assert_eq!(bytes_lea, vec![0x48, 0x8D, 0x05, 0x20, 0x00, 0x00, 0x00]);
+
+        // 64-bit push rejects values that would sign-extend wrongly
+        assert!(parse_assemble_input("push 0x80000000", 64, ip).is_none());
+        assert!(parse_assemble_input("push 0x7FFFFFFF", 64, ip).is_some());
     }
 }
 

@@ -18,8 +18,17 @@ use std::io::Result;
 pub fn revert_range(app: &mut App, start: usize, end: usize) -> usize {
     let (start, end) = (start.min(end), start.max(end));
 
+    let mut matching: Vec<usize> = app
+        .hex_view
+        .changed_bytes
+        .keys()
+        .copied()
+        .filter(|&ofs| ofs >= start && ofs <= end)
+        .collect();
+    matching.sort_unstable();
+
     let mut count = 0;
-    for ofs in start..=end {
+    for ofs in matching {
         if let Some(val) = app.hex_view.changed_bytes.remove(&ofs) {
             app.hex_view.redo_history.push((ofs, val));
             count += 1;
@@ -32,7 +41,6 @@ pub fn revert_range(app: &mut App, start: usize, end: usize) -> usize {
     if count > 0 {
         app.view_generation = app.view_generation.wrapping_add(1);
     }
-
 
     // A half-typed byte inside the reverted range no longer exists.
     if app
@@ -143,9 +151,15 @@ pub fn fill_with(app: &mut App, with: u8, advance: bool) {
 }
 
 pub fn edit_events(app: &mut App, key: KeyEvent) -> Result<bool> {
-    // Any key other than a hex digit ends the half-typed byte, so the next digit
-    // starts a fresh high nibble instead of completing one at a stale offset.
-    if !matches!(key.code, KeyCode::Char(c) if c.is_ascii_hexdigit()) {
+    // Any key other than a hex digit (without Ctrl/Alt) ends the half-typed byte,
+    // so the next digit starts a fresh high nibble instead of completing one at a
+    // stale offset.
+    if !matches!(
+        key.code,
+        KeyCode::Char(c)
+            if c.is_ascii_hexdigit()
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    ) {
         app.hex_view.nibble_pending = None;
     }
 
@@ -230,6 +244,15 @@ pub fn edit_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             app.dialog_renderer = Some(super::edit_dialog::dialog_edit_draw);
         }
 
+        // Ctrl+S opens the Save File dialog.
+        KeyCode::Char('s') | KeyCode::Char('S')
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            crate::global::save::open_save_dialog(app);
+            return Ok(false);
+        }
+
         // Backspace also steps left, which is not a movement key elsewhere.
         KeyCode::Backspace if app.hex_view.offset > 0 => {
             app.hex_view.selection.clear();
@@ -253,14 +276,14 @@ pub fn edit_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             crate::app::App::log(app, format!("Edit target switched to {}", target_name));
         }
 
-        // Ctrl-combinations are commands, never text. Without this guard an
-        // encoding column typed a literal 'z' into the file for Ctrl+Z, and the byte
-        // column ran its `z` fill-with-zero shortcut.
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+        // Ctrl/Alt-combinations are commands, never text. Without this guard an
+        // encoding column typed a literal 'z'/'e' into the file, and the byte
+        // column treated Alt+E/B/N/M/H as hex digits.
+        KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
             use crate::editor::EditingTarget;
             match app.hex_view.editing_target {
                 EditingTarget::Hex => {
-                    if c.is_ascii_hexdigit() && !key.modifiers.contains(KeyModifiers::CONTROL) {
+                    if c.is_ascii_hexdigit() {
                         type_hex_nibble(app, c);
                     // Edit mode is for typing bytes and nothing else now. The bare
                     // letters it used to carry are gone: 'z'/'n' (fill 0x00 / 0x90)
@@ -714,5 +737,19 @@ mod edit_navigation_tests {
         app.hex_view.offset = 0x40;
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         assert_eq!(app.hex_view.offset, 0x3F);
+    }
+
+    #[test]
+    fn alt_shortcuts_do_not_write_bytes_in_edit_mode() {
+        let mut app = app_in_edit_mode();
+        app.hex_view.offset = 0x10;
+        for ch in ['e', 'b', 'a', 'c', 'd', 'f'] {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::ALT);
+        }
+        assert!(
+            app.hex_view.changed_bytes.is_empty(),
+            "Alt+<hex> must not modify the binary in F2 edit mode"
+        );
+        assert_eq!(app.hex_view.nibble_pending, None);
     }
 }

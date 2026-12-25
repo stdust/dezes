@@ -58,16 +58,22 @@ pub fn field_at_cursor(app: &App) -> Option<KvField> {
             Some(rows.swap_remove(idx))
         }
         3 => {
-            // Clamped here as well as in the `Down` handler: this is the point
-            // where the index becomes a file offset, so the bound belongs where
-            // the arithmetic happens rather than only where the index is
-            // incremented.
-            let idx = idx.min(DATA_DIRECTORY_COUNT - 1);
+            let opt = pe.optional_header.as_ref()?;
+            let count = (opt.data_directories.data_directories.len()).min(DATA_DIRECTORY_COUNT);
+            if count == 0 || idx >= count {
+                return None;
+            }
             let dir_names = fields::DATA_DIRECTORY_NAMES;
             let name = dir_names.get(idx).copied().unwrap_or("Data Directory");
             // The array is not at a fixed +96: PE32+ pushes it 24 bytes further
             // out through the wider stack/heap fields.
             let dd_base = OptionalHeaderLayout::from_pe(pe).data_directory(idx);
+            let opt_end = (pe.dos_header.pe_pointer as usize)
+                .saturating_add(24)
+                .saturating_add(pe.coff_header.size_of_optional_header as usize);
+            if dd_base.checked_add(8).is_none_or(|e| e > opt_end) {
+                return None;
+            }
             if app.header_view.detail_col_index == 0 {
                 Some(KvField::cell(dd_base, 4, format!("{} RVA", name)))
             } else {
@@ -358,9 +364,15 @@ pub fn view_header_pe_events(app: &mut App, key: KeyEvent) -> Result<bool> {
                         let idx = app.header_view.detail_index;
                         if let Some(Some((_, dd))) = data_dirs.get(idx)
                             && dd.virtual_address > 0
-                            && let Some(ofs) = app.va_to_offset(app.get_image_base().wrapping_add(dd.virtual_address as u64))
                         {
-                            target_offset = Some(ofs);
+                            // Data Directory #4 (Certificate Table) stores a raw file offset, not an RVA.
+                            let resolved = if idx == 4 {
+                                let raw = dd.virtual_address as usize;
+                                (raw < app.file_info.buffer_len()).then_some(raw)
+                            } else {
+                                app.va_to_offset(app.get_image_base().wrapping_add(dd.virtual_address as u64))
+                            };
+                            target_offset = resolved;
                         }
                     }
                 }

@@ -2,6 +2,7 @@ mod app;
 mod commands;
 mod config;
 mod database;
+mod diff;
 mod disasm;
 mod draw;
 mod editor;
@@ -142,6 +143,9 @@ struct Args {
     /// File to open
     file: Option<String>,
 
+    /// Optional second file to open in dual-file binary diff mode
+    file2: Option<String>,
+
     /// Initial cursor offset (hex default; `t` suffix = decimal)
     #[arg(short, long, default_value = "0")]
     offset: String,
@@ -159,13 +163,23 @@ fn main() {
     // read init file ignoring errors
     let _ = app.read_initfile();
 
-    if let Some(ref filename) = args.file {
-        if let Err(e) = app.load_file(filename, cursor_offset, args.readonly) {
-            App::log(&mut app, format!("Failed to open {}: {}", filename, e));
+    match (&args.file, &args.file2) {
+        (Some(f1), Some(f2)) => {
+            if let Err(e) = app.load_diff_files(f1, f2, cursor_offset, args.readonly) {
+                App::log(&mut app, format!("Failed to open diff ({}, {}): {}", f1, f2, e));
+                app.error(format!("Failed to open diff: {}", e));
+                app.open_file_dialog();
+            }
+        }
+        (Some(filename), None) => {
+            if let Err(e) = app.load_file(filename, cursor_offset, args.readonly) {
+                App::log(&mut app, format!("Failed to open {}: {}", filename, e));
+                app.open_file_dialog();
+            }
+        }
+        _ => {
             app.open_file_dialog();
         }
-    } else {
-        app.open_file_dialog();
     }
 
     app.list_state.select_first();
@@ -357,5 +371,21 @@ mod terminal_tests {
         ) {
         }
         let _: fn(super::Tui) = only_accepts_buffered;
+    }
+
+    #[test]
+    fn cli_parses_zero_one_and_two_files() {
+        use clap::Parser;
+        let zero = super::Args::try_parse_from(["dezes"]).expect("0 files");
+        assert_eq!(zero.file, None);
+        assert_eq!(zero.file2, None);
+
+        let one = super::Args::try_parse_from(["dezes", "first.bin"]).expect("1 file");
+        assert_eq!(one.file.as_deref(), Some("first.bin"));
+        assert_eq!(one.file2, None);
+
+        let two = super::Args::try_parse_from(["dezes", "first.bin", "second.bin"]).expect("2 files");
+        assert_eq!(two.file.as_deref(), Some("first.bin"));
+        assert_eq!(two.file2.as_deref(), Some("second.bin"));
     }
 }

@@ -233,7 +233,7 @@ fn find_existing_theme_file() -> Option<PathBuf> {
 /// go through exactly the same parser as `disasm.theme` - otherwise the two
 /// paths could drift on which keys or colour spellings they accept.
 fn apply_theme_text(theme: &mut DisasmTheme, data: &str) {
-    for line in data.lines() {
+    for line in data.strip_prefix('\u{FEFF}').unwrap_or(data).lines() {
         let trimmed = line.trim();
         // Skip comments, blanks, and the stray braces a leftover JSON file
         // still has.
@@ -470,29 +470,38 @@ pub fn disasm_section_text(theme: &DisasmTheme) -> String {
 /// these keys, and the caller then falls back to a built-in preset instead of
 /// resetting the view to the compiled-in defaults.
 pub fn has_disasm_keys(data: &str) -> bool {
-    let mut probe = DisasmTheme::default();
-    // Flip every field to a colour no preset uses, then see whether parsing put
-    // anything back. Cheaper to reason about than duplicating the key list.
-    let sentinel = Color::Rgb(1, 2, 3);
-    macro_rules! set_sentinel {
+    let mut keys = std::collections::HashSet::new();
+    let _probe = DisasmTheme::default();
+    macro_rules! collect_key {
         ($t:ident, $field:ident) => {
-            $t.$field = sentinel;
+            keys.insert(stringify!($field));
         };
     }
-    disasm_theme_fields!(probe, set_sentinel);
+    disasm_theme_fields!(_probe, collect_key);
 
-    apply_theme_text(&mut probe, data);
-
-    let mut changed = false;
-    macro_rules! check_field {
-        ($t:ident, $field:ident) => {
-            if $t.$field != sentinel {
-                changed = true;
-            }
+    for line in data.strip_prefix('\u{FEFF}').unwrap_or(data).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('{')
+            || trimmed.starts_with('}')
+        {
+            continue;
+        }
+        let Some((key, val)) = trimmed
+            .split_once('=')
+            .or_else(|| trimmed.trim_end_matches(',').split_once(':'))
+        else {
+            continue;
         };
+        let key = key.trim().trim_matches('"');
+        let val = val.trim().trim_end_matches(',').trim().trim_matches('"');
+        if keys.contains(key) && parse_color_str(val).is_some() {
+            return true;
+        }
     }
-    disasm_theme_fields!(probe, check_field);
-    changed
+    false
 }
 
 /// Files a `<name>` argument could refer to, in priority order.
@@ -519,9 +528,18 @@ fn disasm_theme_candidates(name: &str) -> Vec<PathBuf> {
     };
 
     for base in theme_search_dirs() {
-        out.push(base.join("themes").join(&file_name));
-        out.push(base.join(&file_name));
-        out.push(legacy_disasm_theme_dir(&base).join(&file_name));
+        let candidate1 = base.join("themes").join(&file_name);
+        if base.file_name().and_then(|n| n.to_str()) != Some("themes") && !out.contains(&candidate1) {
+            out.push(candidate1);
+        }
+        let candidate2 = base.join(&file_name);
+        if !out.contains(&candidate2) {
+            out.push(candidate2);
+        }
+        let candidate3 = legacy_disasm_theme_dir(&base).join(&file_name);
+        if !out.contains(&candidate3) {
+            out.push(candidate3);
+        }
     }
     out
 }

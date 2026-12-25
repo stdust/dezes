@@ -11,6 +11,7 @@ All notable changes to the **Dezes** project are documented in this file.
 - **Wider Strings Viewer**: Expanded the Strings Dialog viewport to 75% screen width, eliminating clipping on long string references.
 - **Disassembly Theme Refinements**: Updated return instruction highlighting and theme rendering.
 - **Non-Executable Disassembly Tab Refusal**: Displayed localized error message (`ErrNoCodeSection`) when pressing `Tab` / `Shift+Tab` in Hex view on files where disassembly view is not supported.
+- **Disassembly Copy Shortcuts**: Added `Shift+C` to copy selected instruction bytes as spaced uppercase hex and `Shift+P` to copy a compact wildcard byte pattern (`??` for operand bytes, opcodes/prefixes kept) that pastes directly into Find Pattern.
 
 ## [0.8.1] - 2026-08-08
 

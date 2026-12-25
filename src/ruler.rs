@@ -10,6 +10,77 @@ use std::fmt::Write;
 use crate::app::App;
 
 pub fn ruler_draw(app: &mut App, frame: &mut Frame, area: Rect) {
+    // Header style: Dynamic topbar style from .theme file
+    let header_style = app.config.theme.topbar.add_modifier(Modifier::BOLD);
+
+    let sep_header_bg = app.config.theme.topbar.bg.unwrap_or(Color::Rgb(180, 188, 198));
+    let sep_header_fg = app.config.theme.dimmed.fg.unwrap_or(Color::Rgb(90, 100, 115));
+    let sep_header_style = Style::default()
+        .bg(sep_header_bg)
+        .fg(sep_header_fg)
+        .add_modifier(Modifier::BOLD);
+
+    if app.editor_view == crate::editor::AppView::Disasm {
+        // Shared with disasm::draw so the ruler and the table can't drift apart.
+        let va_len = crate::disasm::draw::va_col_width(app);
+        let func_len = crate::disasm::draw::FUNC_COL_WIDTH;
+        let jump_len = crate::disasm::draw::JUMP_COL_WIDTH;
+        let bytes_len = crate::disasm::draw::BYTES_COL_WIDTH;
+        let disasm_len = crate::disasm::draw::DISASM_COL_WIDTH;
+
+        let disasm_header_layout = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(va_len),
+                Constraint::Length(1), // separator 1
+                Constraint::Length(func_len), // function bracket column (1)
+                Constraint::Length(jump_len), // jump column (2)
+                Constraint::Length(bytes_len),
+                Constraint::Length(1), // separator 2
+                Constraint::Length(disasm_len), // instruction column
+                Constraint::Length(1), // separator 3
+                Constraint::Min(0),   // Comment column
+            ])
+            .split(area);
+
+        let addr_title = "Address";
+        let addr_str = format!("{:^width$}", addr_title, width = va_len as usize);
+        let addr_para = Paragraph::new(addr_str).style(header_style);
+
+        let func_para = Paragraph::new(" ").style(header_style);
+        let jump_para = Paragraph::new("  ").style(header_style);
+
+        let bytes_title = "Hex dump";
+        let bytes_str = format!(" {:<width$}", bytes_title, width = (bytes_len - 1) as usize);
+        let bytes_para = Paragraph::new(bytes_str).style(header_style);
+
+        let disasm_title = "Disassembly";
+        let disasm_str = format!(" {:<width$}", disasm_title, width = (disasm_len - 1) as usize);
+        let disasm_para = Paragraph::new(disasm_str).style(header_style);
+
+        let comment_title = "Comment";
+        let comment_para = Paragraph::new(format!(" {}", comment_title)).style(header_style);
+
+        let sep1 = Paragraph::new("│").style(sep_header_style);
+        let sep2 = Paragraph::new("│").style(sep_header_style);
+        let sep3 = Paragraph::new("│").style(sep_header_style);
+
+        let bg_fill = Paragraph::new("").style(header_style);
+        frame.render_widget(Clear, area);
+        frame.render_widget(bg_fill, area);
+
+        frame.render_widget(addr_para, disasm_header_layout[0]);
+        frame.render_widget(sep1, disasm_header_layout[1]);
+        frame.render_widget(func_para, disasm_header_layout[2]);
+        frame.render_widget(jump_para, disasm_header_layout[3]);
+        frame.render_widget(bytes_para, disasm_header_layout[4]);
+        frame.render_widget(sep2, disasm_header_layout[5]);
+        frame.render_widget(disasm_para, disasm_header_layout[6]);
+        frame.render_widget(sep3, disasm_header_layout[7]);
+        frame.render_widget(comment_para, disasm_header_layout[8]);
+        return;
+    }
+
     let pad_len = app.get_addr_col_width() as u16;
     let bpl = app.config.hex_mode_bytes_per_line.max(1);
 
@@ -72,77 +143,6 @@ pub fn ruler_draw(app: &mut App, frame: &mut Frame, area: Rect) {
             ])
             .split(area)
     };
-
-    // Header style: Dynamic topbar style from .theme file
-    let header_style = app.config.theme.topbar.add_modifier(Modifier::BOLD);
-
-    let sep_header_bg = app.config.theme.topbar.bg.unwrap_or(Color::Rgb(180, 188, 198));
-    let sep_header_fg = app.config.theme.dimmed.fg.unwrap_or(Color::Rgb(90, 100, 115));
-    let sep_header_style = Style::default()
-        .bg(sep_header_bg)
-        .fg(sep_header_fg)
-        .add_modifier(Modifier::BOLD);
-
-    if app.editor_view == crate::editor::AppView::Disasm {
-        // Shared with disasm::draw so the ruler and the table can't drift apart.
-        let va_len = crate::disasm::draw::va_col_width(app);
-        let func_len = crate::disasm::draw::FUNC_COL_WIDTH;
-        let jump_len = crate::disasm::draw::JUMP_COL_WIDTH;
-        let bytes_len = crate::disasm::draw::BYTES_COL_WIDTH;
-        let disasm_len = crate::disasm::draw::DISASM_COL_WIDTH;
-
-        let disasm_header_layout = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(vec![
-                Constraint::Length(va_len),
-                Constraint::Length(1), // separator 1
-                Constraint::Length(func_len), // function bracket column (1)
-                Constraint::Length(jump_len), // jump column (2)
-                Constraint::Length(bytes_len),
-                Constraint::Length(1), // separator 2
-                Constraint::Length(disasm_len), // instruction column
-                Constraint::Length(1), // separator 3
-                Constraint::Min(0),   // Comment column
-            ])
-            .split(area);
-
-        let addr_title = "Address";
-        let addr_str = format!("{:^width$}", addr_title, width = va_len as usize);
-        let addr_para = Paragraph::new(addr_str).style(header_style);
-
-        let func_para = Paragraph::new(" ").style(header_style);
-        let jump_para = Paragraph::new("  ").style(header_style);
-
-        let bytes_title = "Hex dump";
-        let bytes_str = format!(" {:<width$}", bytes_title, width = (bytes_len - 1) as usize);
-        let bytes_para = Paragraph::new(bytes_str).style(header_style);
-
-        let disasm_title = "Disassembly";
-        let disasm_str = format!(" {:<width$}", disasm_title, width = (disasm_len - 1) as usize);
-        let disasm_para = Paragraph::new(disasm_str).style(header_style);
-
-        let comment_title = "Comment";
-        let comment_para = Paragraph::new(format!(" {}", comment_title)).style(header_style);
-
-        let sep1 = Paragraph::new("│").style(sep_header_style);
-        let sep2 = Paragraph::new("│").style(sep_header_style);
-        let sep3 = Paragraph::new("│").style(sep_header_style);
-
-        let bg_fill = Paragraph::new(" ".repeat(area.width as usize)).style(header_style);
-        frame.render_widget(Clear, area);
-        frame.render_widget(bg_fill, area);
-
-        frame.render_widget(addr_para, disasm_header_layout[0]);
-        frame.render_widget(sep1, disasm_header_layout[1]);
-        frame.render_widget(func_para, disasm_header_layout[2]);
-        frame.render_widget(jump_para, disasm_header_layout[3]);
-        frame.render_widget(bytes_para, disasm_header_layout[4]);
-        frame.render_widget(sep2, disasm_header_layout[5]);
-        frame.render_widget(disasm_para, disasm_header_layout[6]);
-        frame.render_widget(sep3, disasm_header_layout[7]);
-        frame.render_widget(comment_para, disasm_header_layout[8]);
-        return;
-    }
 
     // 1. Offset / VA title
     let addr_title = if app.hex_view.show_va { "VA" } else { "Offset" };

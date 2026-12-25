@@ -59,6 +59,7 @@ pub fn status_bar_draw(app: &mut App, frame: &mut Frame, area: Rect) {
                 crate::editor::AppView::Disasm => Cow::Borrowed("DISASM"),
                 crate::editor::AppView::Header => Cow::Borrowed("HEADER"),
                 crate::editor::AppView::Text => Cow::Borrowed("TEXT"),
+                crate::editor::AppView::Diff => Cow::Borrowed("DIFF"),
                 // The Hex view names itself like the other three. It used to read
                 // `NORMAL` - vi's normal mode - which was both a leftover from the
                 // vi-style bindings and the one entry in this field that described a
@@ -98,6 +99,7 @@ pub fn status_bar_draw(app: &mut App, frame: &mut Frame, area: Rect) {
         UIState::DialogPatches => Cow::Borrowed("PATCHES"),
         UIState::DialogReplacePattern => Cow::Borrowed("REPLACE/PATTERN"),
         UIState::DialogFindPattern => Cow::Borrowed("FIND/PATTERN"),
+        UIState::DialogSaveFile => Cow::Borrowed("SAVE"),
         UIState::DialogXref => Cow::Borrowed("XREF"),
         UIState::DialogStringRef => Cow::Borrowed("STR REFS"),
         UIState::DialogAssemble => Cow::Borrowed("ASSEMBLE"),
@@ -116,27 +118,53 @@ pub fn status_bar_draw(app: &mut App, frame: &mut Frame, area: Rect) {
         String::new()
     };
 
-    let filename = &app.file_info.name;
-
-    // Bracketed so it reads as a badge on the filename rather than as part of it:
-    // `sample.bin [Read Only]`, not `sample.bin Read Only`.
-    let read_only = if app.file_info.is_running_locked {
-        let dirty = if !app.hex_view.changed_bytes.is_empty() { "*" } else { "" };
-        format!(" [{}{}]", crate::i18n::M::Running.tr(app.config.lang), dirty)
-    } else if app.file_info.is_read_only {
-        let dirty = if !app.hex_view.changed_bytes.is_empty() { "*" } else { "" };
-        format!(" [{}{}]", crate::i18n::M::ReadOnly.tr(app.config.lang), dirty)
+    let left_text = if app.editor_view == crate::editor::AppView::Diff {
+        if let (Some(diff), Some(top), Some(bot)) = (
+            app.diff_view.as_ref(),
+            app.diff_pane_snapshot(crate::diff::DiffPaneId::Top),
+            app.diff_pane_snapshot(crate::diff::DiffPaneId::Bottom),
+        ) {
+            let t_dirty = if top.is_dirty() { "*" } else { "" };
+            let b_dirty = if bot.is_dirty() { "*" } else { "" };
+            let active_lbl = match diff.active_pane {
+                crate::diff::DiffPaneId::Top => "TOP",
+                crate::diff::DiffPaneId::Bottom => "BOT",
+            };
+            format!(
+                "[{}] {}{} ⇄ {}{}{}",
+                active_lbl,
+                top.file_info.name,
+                t_dirty,
+                bot.file_info.name,
+                b_dirty,
+                match_count_str
+            )
+        } else {
+            "DIFF".to_string()
+        }
     } else {
-        String::new()
-    };
+        let filename = &app.file_info.name;
 
-    let section_badge = if let Some(sec_name) = app.section_at_offset(app.hex_view.offset) {
-        format!(" [{}]", sec_name)
-    } else {
-        String::new()
-    };
+        // Bracketed so it reads as a badge on the filename rather than as part of it:
+        // `sample.bin [Read Only]`, not `sample.bin Read Only`.
+        let read_only = if app.file_info.is_running_locked {
+            let dirty = if !app.hex_view.changed_bytes.is_empty() { "*" } else { "" };
+            format!(" [{}{}]", crate::i18n::M::Running.tr(app.config.lang), dirty)
+        } else if app.file_info.is_read_only {
+            let dirty = if !app.hex_view.changed_bytes.is_empty() { "*" } else { "" };
+            format!(" [{}{}]", crate::i18n::M::ReadOnly.tr(app.config.lang), dirty)
+        } else {
+            String::new()
+        };
 
-    let left_text = format!("{}{}{}{}", filename, section_badge, read_only, match_count_str);
+        let section_badge = if let Some(sec_name) = app.section_at_offset(app.hex_view.offset) {
+            format!(" [{}]", sec_name)
+        } else {
+            String::new()
+        };
+
+        format!("{}{}{}{}", filename, section_badge, read_only, match_count_str)
+    };
 
     // Shown for any live selection, not just while in 'v' selection mode: a
     // Shift+arrow selection leaves the state as Normal, so keying off the
@@ -172,8 +200,20 @@ pub fn status_bar_draw(app: &mut App, frame: &mut Frame, area: Rect) {
 
     let show_va = app.hex_view.show_va || app.editor_view == crate::editor::AppView::Disasm;
     let width = app.get_addr_col_width();
-    let cur_addr = if show_va { app.get_va(app.hex_view.offset) } else { app.hex_view.offset as u64 };
+    let cur_addr = if app.editor_view == crate::editor::AppView::Diff {
+        app.hex_view.offset as u64
+    } else if show_va {
+        app.get_va(app.hex_view.offset)
+    } else {
+        app.hex_view.offset as u64
+    };
     let addr_fmt = format!("{:>width$X}", cur_addr, width = width);
+
+    let file_type_str = if app.editor_view == crate::editor::AppView::Diff {
+        "DIFF"
+    } else {
+        app.file_info.r#type
+    };
 
     // Pre-allocated single string buffer optimization (Allocation reduced from 8 to 1)
     // Every slot below has a fixed width, so no field ever moves: the block is
@@ -195,7 +235,7 @@ pub fn status_bar_draw(app: &mut App, frame: &mut Frame, area: Rect) {
     let _ = write!(
         right_text,
         " {:<width$} │",
-        app.file_info.r#type,
+        file_type_str,
         width = TYPE_WIDTH
     );
     let _ = write!(right_text, " {} │", selected_str);
@@ -527,22 +567,21 @@ mod slot_width_tests {
         );
 
         // At first section offset, should show section name
-        if let Some(pe) = &app.header_view.pe {
-            if let Some(sec) = pe.sections.first() {
-                if sec.size_of_raw_data > 0 {
-                    app.hex_view.offset = sec.pointer_to_raw_data as usize;
-                    let sec_name = sec.name().unwrap_or("?");
-                    let expected_badge = format!("[{}]", sec_name);
-                    let rendered = render(&mut app, 140);
-                    assert!(
-                        rendered.contains(&expected_badge),
-                        "expected {} badge at offset 0x{:X}: {}",
-                        expected_badge,
-                        app.hex_view.offset,
-                        rendered
-                    );
-                }
-            }
+        if let Some(pe) = &app.header_view.pe
+            && let Some(sec) = pe.sections.first()
+            && sec.size_of_raw_data > 0
+        {
+            app.hex_view.offset = sec.pointer_to_raw_data as usize;
+            let sec_name = sec.name().unwrap_or("?");
+            let expected_badge = format!("[{}]", sec_name);
+            let rendered = render(&mut app, 140);
+            assert!(
+                rendered.contains(&expected_badge),
+                "expected {} badge at offset 0x{:X}: {}",
+                expected_badge,
+                app.hex_view.offset,
+                rendered
+            );
         }
     }
 

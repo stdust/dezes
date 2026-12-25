@@ -73,6 +73,7 @@ fn refresh_after_base_change(app: &mut App) {
     }
 
     app.view_generation = app.view_generation.wrapping_add(1);
+    app.file_generation = app.file_generation.wrapping_add(1);
 }
 
 pub fn dialog_base_draw(app: &mut App, frame: &mut Frame) {

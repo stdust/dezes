@@ -103,7 +103,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
                 let sep_height = horizontal_layout[0].height as usize;
                 let bg_color = app.config.theme.main.bg.unwrap_or(Color::Reset);
-                let sep_style = Style::default().fg(Color::Rgb(90, 100, 115)).bg(bg_color);
+                let sep_fg = app.config.theme.dimmed.fg.unwrap_or(Color::DarkGray);
+                let sep_style = Style::default().fg(sep_fg).bg(bg_color);
                 // Built once and borrowed by all four separators, instead of
                 // cloning the String three extra times every frame.
                 let sep_str = "│\n".repeat(sep_height);
@@ -136,7 +137,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
                 let sep_height = horizontal_layout[0].height as usize;
                 let bg_color = app.config.theme.main.bg.unwrap_or(Color::Reset);
-                let sep_style = Style::default().fg(Color::Rgb(90, 100, 115)).bg(bg_color);
+                let sep_fg = app.config.theme.dimmed.fg.unwrap_or(Color::DarkGray);
+                let sep_style = Style::default().fg(sep_fg).bg(bg_color);
                 let sep_str = "│\n".repeat(sep_height);
                 let sep_para1 = Paragraph::new(sep_str.as_str()).style(sep_style);
                 let sep_para2 = Paragraph::new(sep_str.as_str()).style(sep_style);
@@ -214,7 +216,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .split(content_area);
 
             header::draw::header_contents_draw(app, frame, horizontal_layout[0]);
-            app.text_view.area_height = horizontal_layout[0].height;
 
             if app.config.scrollbar {
                 crate::scrollbar::draw_scrollbar(app, frame, scrollbar_area);
@@ -254,6 +255,24 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             if app.config.scrollbar {
                 crate::scrollbar::draw_scrollbar(app, frame, scrollbar_area);
             }
+        }
+        AppView::Diff => {
+            let constraints = vec![
+                Constraint::Percentage(100), // split top/bottom diff panes
+                Constraint::Length(1),       // status bar
+                Constraint::Length(1),       // command / hint bar
+            ];
+
+            let vertical_layout = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints(constraints)
+                .split(frame.area());
+
+            app.scrollbar_area = Rect::default();
+            crate::diff::draw::draw_diff_view(app, frame, vertical_layout[0]);
+            global::status_bar::status_bar_draw(app, frame, vertical_layout[1]);
+            app.command_area = vertical_layout[2];
+            comment::comment_show_draw(app, frame);
         }
     }
 

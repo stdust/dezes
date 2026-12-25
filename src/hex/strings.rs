@@ -183,7 +183,7 @@ pub fn dialog_strings_draw(app: &mut App, frame: &mut Frame) {
     }
     frame.render_stateful_widget(list, chunks[0], &mut window_state);
 
-    if total == 0 && matches_the_empty_string(app.hex_view.strings_regex_input.value()) {
+    if total == 0 && app.hex_view.strings_regex_empty_warning {
         let notice = ratatui::widgets::Paragraph::new(
             crate::i18n::M::WarnRegexEmptyOnly.tr(app.config.lang),
         )
@@ -291,6 +291,8 @@ pub fn update_strings_filter(app: &mut App) {
     }
 
     app.hex_view.strings_filtered = filtered;
+    app.hex_view.strings_regex_empty_warning =
+        !pattern.is_empty() && compiled.as_ref().is_some_and(|re| re.is_match(""));
 
     let len = app.hex_view.strings_filtered.len();
     match app.list_state.selected() {
@@ -606,6 +608,34 @@ pub struct StringEdit {
     pub anchor: Option<usize>,
     pub error: Option<String>,
     pub return_state: Option<UIState>,
+    pub orig_len: usize,
+}
+
+fn recompute_string_edit_budget(app: &mut App) {
+    let offset = app.hex_view.string_edit.offset;
+    let orig_len = app.hex_view.string_edit.orig_len;
+    let encoding = app.hex_view.string_edit.encoding;
+    let is_utf16 = encoding == StringEncoding::Utf16;
+    let term_size = if is_utf16 { 2 } else { 1 };
+    let buf_len = app.file_info.buffer_len();
+    let extra_start = offset.saturating_add(orig_len);
+    let mut tail = [0u8; 512];
+    let n = if extra_start < buf_len {
+        app.read_effective_slice(extra_start, &mut tail)
+    } else {
+        0
+    };
+    let extra_zeros = count_trailing_zeros(&tail[..n], 0, is_utf16);
+    let mut total_capacity = orig_len.saturating_add(extra_zeros).min(buf_len.saturating_sub(offset));
+    if is_utf16 {
+        total_capacity &= !1;
+    }
+    let mut budget = total_capacity.saturating_sub(term_size);
+    if is_utf16 {
+        budget &= !1;
+    }
+    app.hex_view.string_edit.total_capacity = total_capacity;
+    app.hex_view.string_edit.budget = budget;
 }
 
 fn string_edit_field(app: &mut App) -> (&mut tui_input::Input, &mut Option<usize>) {
@@ -643,18 +673,38 @@ pub fn open_string_edit(app: &mut App) {
     };
 
     let initial_encoding = if app.hex_view.strings_encoding == StringEncoding::Ascii {
-        StringEncoding::Cp949
+        if app.text_view.table == encoding_rs::GBK {
+            StringEncoding::Cp936
+        } else if app.text_view.table == encoding_rs::EUC_KR {
+            StringEncoding::Cp949
+        } else if app.text_view.table == encoding_rs::UTF_8 {
+            StringEncoding::Utf8
+        } else {
+            StringEncoding::Ascii
+        }
     } else {
         app.hex_view.strings_encoding
     };
 
     let is_utf16 = initial_encoding == StringEncoding::Utf16;
     let term_size = if is_utf16 { 2 } else { 1 };
-    let extra_zeros = app.with_effective_buffer(|buffer| {
-        count_trailing_zeros(buffer, found.offset + found.size, is_utf16)
-    });
-    let total_capacity = found.size + extra_zeros;
-    let budget = total_capacity.saturating_sub(term_size);
+    let buf_len = app.file_info.buffer_len();
+    let extra_start = found.offset.saturating_add(found.size);
+    let mut tail = [0u8; 512];
+    let n = if extra_start < buf_len {
+        app.read_effective_slice(extra_start, &mut tail)
+    } else {
+        0
+    };
+    let extra_zeros = count_trailing_zeros(&tail[..n], 0, is_utf16);
+    let mut total_capacity = found.size.saturating_add(extra_zeros).min(buf_len.saturating_sub(found.offset));
+    if is_utf16 {
+        total_capacity &= !1;
+    }
+    let mut budget = total_capacity.saturating_sub(term_size);
+    if is_utf16 {
+        budget &= !1;
+    }
 
     let cursor = found.content.chars().count();
     app.hex_view.string_edit = StringEdit {
@@ -667,6 +717,7 @@ pub fn open_string_edit(app: &mut App) {
         anchor: Some(0),
         error: None,
         return_state: Some(UIState::DialogStrings),
+        orig_len: found.size,
     };
     app.state = UIState::DialogStringEdit;
     app.dialog_2nd_renderer = Some(dialog_string_edit_draw);
@@ -675,6 +726,7 @@ pub fn open_string_edit(app: &mut App) {
 fn commit_string_edit(app: &mut App) {
     let text = app.hex_view.string_edit.input.value().to_string();
     let budget = app.hex_view.string_edit.budget;
+    let total_capacity = app.hex_view.string_edit.total_capacity;
     let offset = app.hex_view.string_edit.offset;
     let encoding = app.hex_view.string_edit.encoding;
 
@@ -686,10 +738,12 @@ fn commit_string_edit(app: &mut App) {
     }
 
     let bytes = crate::util::encode_text(&text, encoding.codec());
-    if bytes.len() > budget {
+    let null_term_len = if encoding == StringEncoding::Utf16 { 2 } else { 1 };
+    if bytes.len() > budget || bytes.len().saturating_add(null_term_len) > total_capacity {
+        let effective_budget = budget.min(total_capacity.saturating_sub(null_term_len));
         let message = crate::i18n::fill(
             crate::i18n::M::ErrStringTooLong.tr(app.config.lang),
-            &[&bytes.len().to_string(), &budget.to_string()],
+            &[&bytes.len().to_string(), &effective_budget.to_string()],
         );
         app.hex_view.string_edit.error = Some(message);
         crate::beep!();
@@ -701,10 +755,12 @@ fn commit_string_edit(app: &mut App) {
             crate::hex::edit::record_edit(app, target_ofs, *byte);
         }
     }
-    let null_term_len = if encoding == StringEncoding::Utf16 { 2 } else { 1 };
     let row = app.hex_view.string_edit.row;
-    let orig_cap = app.strings.get(row).map(|s| s.size + null_term_len).unwrap_or(bytes.len() + null_term_len);
-    let end_cap = (bytes.len() + null_term_len).max(orig_cap);
+    let orig_len = app.hex_view.string_edit.orig_len;
+    let orig_cap = app.strings.get(row).map(|s| s.size.saturating_add(null_term_len)).unwrap_or(orig_len.saturating_add(null_term_len));
+    // Clamp strictly to `total_capacity` so unterminated strings or Alt+E encoding
+    // switches can never zero out adjacent binary data.
+    let end_cap = bytes.len().saturating_add(null_term_len).max(orig_cap).min(total_capacity);
     let padding = end_cap.saturating_sub(bytes.len());
     for i in bytes.len()..end_cap {
         if let Some(target_ofs) = offset.checked_add(i) {
@@ -716,7 +772,16 @@ fn commit_string_edit(app: &mut App) {
     let addr = if use_va { app.get_va(offset) } else { offset as u64 };
     if let Some(found) = app.strings.get_mut(row) {
         found.content = text.clone();
+        found.size = bytes.len();
         found.set_address(addr);
+    } else if row == usize::MAX {
+        for found in &mut app.strings {
+            if found.offset == offset {
+                found.content = text.clone();
+                found.size = bytes.len();
+                found.set_address(addr);
+            }
+        }
     }
 
     let message = crate::i18n::fill(
@@ -824,6 +889,7 @@ pub fn dialog_string_edit_events(app: &mut App, event: &Event) -> Result<bool> {
         KeyCode::Enter => commit_string_edit(app),
         KeyCode::Char('e') | KeyCode::Char('E') if key.modifiers.contains(KeyModifiers::ALT) => {
             app.hex_view.string_edit.encoding = app.hex_view.string_edit.encoding.next();
+            recompute_string_edit_budget(app);
             app.hex_view.string_edit.error = None;
         }
         _ => {
@@ -1513,14 +1579,16 @@ mod strings_scan_tests {
             anchor: None,
             error: None,
             return_state: None,
+            orig_len: 10,
         };
         commit_string_edit(&mut app);
         assert!(app.hex_view.string_edit.error.is_some(), "non-ASCII replacement in ASCII mode must be refused");
     }
 
     #[test]
-    fn ascii_scan_defaults_string_edit_to_cp949() {
+    fn ascii_scan_defaults_string_edit_to_encoding() {
         let mut app = App::new();
+        app.text_view.table = encoding_rs::EUC_KR;
         app.strings = vec![FoundString::new(0x10, "license", 7)];
         app.hex_view.strings_filtered = vec![0];
         app.list_state.select(Some(0));
@@ -1530,6 +1598,16 @@ mod strings_scan_tests {
 
         assert!(matches!(app.state, crate::editor::UIState::DialogStringEdit));
         assert_eq!(app.hex_view.string_edit.encoding, StringEncoding::Cp949);
+
+        // GBK table should default to Cp936
+        app.text_view.table = encoding_rs::GBK;
+        open_string_edit(&mut app);
+        assert_eq!(app.hex_view.string_edit.encoding, StringEncoding::Cp936);
+
+        // UTF-8 table should default to Utf8
+        app.text_view.table = encoding_rs::UTF_8;
+        open_string_edit(&mut app);
+        assert_eq!(app.hex_view.string_edit.encoding, StringEncoding::Utf8);
     }
 
     #[test]
@@ -2512,5 +2590,30 @@ mod string_edit_tests {
         // Reserving 2 bytes for null terminator (00 00) leaves 46 bytes budget!
         assert_eq!(app.hex_view.string_edit.budget, 46);
         assert_eq!(app.hex_view.string_edit.total_capacity, 48);
+    }
+
+    #[test]
+    fn unterminated_ascii_and_utf16_toggle_never_overflow_capacity() {
+        // "Hello" (5 bytes) immediately followed by non-zero 0x01
+        let data = b"Hello\x01\x02\x03\x04\x05".to_vec();
+        let (dir, mut app) = app_with(&data, "unterm_cap");
+        Commands::strings(&mut app);
+        app.list_state.select(Some(0));
+        press(&mut app, KeyCode::F(4));
+        assert_eq!(app.hex_view.string_edit.total_capacity, 5);
+        assert_eq!(app.hex_view.string_edit.budget, 4);
+
+        app.hex_view.string_edit.input = tui_input::Input::new("Hi".to_string());
+        press_edit(&mut app, KeyCode::Enter);
+        // Byte at offset 5 (0x01) must remain untouched
+        assert!(!app.hex_view.changed_bytes.contains_key(&5));
+        assert_eq!(app.read_u8(5), Some(0x01));
+
+        // Toggle to UTF-16 and verify budget recomputes safely
+        press(&mut app, KeyCode::F(4));
+        let key_alt_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT);
+        let _ = dialog_string_edit_events(&mut app, &Event::Key(key_alt_e));
+        assert!(app.hex_view.string_edit.budget <= app.hex_view.string_edit.total_capacity);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

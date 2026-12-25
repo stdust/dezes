@@ -145,12 +145,15 @@ impl ModifyDialog {
         let current = self.op_index;
         let row = (current / cols) as isize;
         let col = (current % cols) as isize;
+        let max_rows = total.div_ceil(cols) as isize;
+
+        if dy == 0 && dx != 0 && row == max_rows - 1 && !total.is_multiple_of(cols) {
+            self.op_index = (current as isize + dx).rem_euclid(total as isize) as usize;
+            return;
+        }
 
         let new_col = (col + dx).rem_euclid(cols as isize);
-        let mut new_row = row + dy;
-        let max_rows = total.div_ceil(cols) as isize;
-        new_row = new_row.rem_euclid(max_rows);
-
+        let new_row = (row + dy).rem_euclid(max_rows);
         let mut next_idx = (new_row * cols as isize + new_col) as usize;
         if next_idx >= total {
             next_idx = total - 1;
@@ -414,9 +417,10 @@ pub fn dialog_modify_events(app: &mut App, event: &Event) -> Result<bool> {
                 return Ok(false);
             }
             KeyCode::Enter => {
-                apply_block_modification(app);
-                app.state = UIState::Normal;
-                app.dialog_renderer = None;
+                if apply_block_modification(app) {
+                    app.state = UIState::Normal;
+                    app.dialog_renderer = None;
+                }
                 return Ok(false);
             }
             _ => {}
@@ -461,7 +465,7 @@ fn modify_field(app: &mut App) -> (&mut Input, &mut Option<usize>) {
     (input, &mut dialog.anchor)
 }
 
-pub fn apply_block_modification(app: &mut App) {
+pub fn apply_block_modification(app: &mut App) -> bool {
     let (start, end) = {
         let s = app.hex_view.selection.start.min(app.hex_view.selection.end);
         let e = app.hex_view.selection.start.max(app.hex_view.selection.end);
@@ -473,7 +477,7 @@ pub fn apply_block_modification(app: &mut App) {
     };
 
     if start > end || start >= app.file_info.size {
-        return;
+        return true;
     }
 
     let (op, val_str, step_str, is_hex, bit_size) = {
@@ -487,18 +491,53 @@ pub fn apply_block_modification(app: &mut App) {
         )
     };
 
+    let needs_operand = !matches!(op, ModifyOp::EndianSwap | ModifyOp::Not | ModifyOp::Random);
     let clean_val = val_str.trim().strip_prefix("0x").or_else(|| val_str.trim().strip_prefix("0X")).unwrap_or(val_str.trim());
-    let operand: u64 = if is_hex {
-        u64::from_str_radix(clean_val, 16).unwrap_or(0)
+    let operand: u64 = if needs_operand {
+        if clean_val.is_empty() {
+            crate::beep!();
+            app.error("Missing operand value".to_string());
+            return false;
+        }
+        let parsed = if is_hex {
+            u64::from_str_radix(clean_val, 16)
+        } else {
+            clean_val.parse::<u64>()
+        };
+        match parsed {
+            Ok(v) => v,
+            Err(_) => {
+                crate::beep!();
+                app.error("Invalid operand value".to_string());
+                return false;
+            }
+        }
     } else {
-        clean_val.parse::<u64>().unwrap_or(0)
+        0
     };
 
     let clean_step = step_str.trim().strip_prefix("0x").or_else(|| step_str.trim().strip_prefix("0X")).unwrap_or(step_str.trim());
-    let step: u64 = if is_hex {
-        u64::from_str_radix(clean_step, 16).unwrap_or(1)
+    let step: u64 = if op == ModifyOp::RollingXor {
+        if clean_step.is_empty() {
+            crate::beep!();
+            app.error("Missing step value".to_string());
+            return false;
+        }
+        let parsed = if is_hex {
+            u64::from_str_radix(clean_step, 16)
+        } else {
+            clean_step.parse::<u64>()
+        };
+        match parsed {
+            Ok(v) => v,
+            Err(_) => {
+                crate::beep!();
+                app.error("Invalid step value".to_string());
+                return false;
+            }
+        }
     } else {
-        clean_step.parse::<u64>().unwrap_or(1)
+        1
     };
 
     let span = end.saturating_sub(start).saturating_add(1);
@@ -509,7 +548,7 @@ pub fn apply_block_modification(app: &mut App) {
             format!("Block too large to modify ({} bytes > {}MB limit)", span, max_mb),
         );
         crate::beep!();
-        return;
+        return false;
     }
 
     let mut bytes = Vec::with_capacity(span.min(1024 * 1024));
@@ -522,7 +561,34 @@ pub fn apply_block_modification(app: &mut App) {
     }
 
     if bytes.is_empty() {
-        return;
+        return true;
+    }
+
+    let unit_bytes = (bit_size / 8).max(1);
+    if op == ModifyOp::Div {
+        let masked_operand = match unit_bytes {
+            1 => (operand as u8) as u64,
+            2 => (operand as u16) as u64,
+            4 => (operand as u32) as u64,
+            _ => operand,
+        };
+        if masked_operand == 0 {
+            crate::beep!();
+            app.error("Division by zero".to_string());
+            return false;
+        }
+    }
+    if unit_bytes > 1 && bytes.len() % unit_bytes != 0 {
+        let remainder = bytes.len() % unit_bytes;
+        crate::app::App::log(
+            app,
+            format!(
+                "Selection size ({} bytes) is not a multiple of {} bytes; trailing {} byte(s) left unmodified",
+                bytes.len(),
+                unit_bytes,
+                remainder
+            ),
+        );
     }
 
     match op {
@@ -693,4 +759,7 @@ pub fn apply_block_modification(app: &mut App) {
         }
     }
     app.hex_view.selection.clear();
+    app.hex_view.shift_anchor = None;
+    app.update_file_headers();
+    true
 }

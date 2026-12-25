@@ -289,9 +289,7 @@ pub fn resolve_goto_target(
     let lower = trimmed.to_ascii_lowercase();
 
     // Check for explicit prefix
-    let (effective_mode, expr) = if lower.starts_with("rva:") {
-        (crate::goto_dialog::GotoMode::Rva, trimmed[4..].trim())
-    } else if lower.starts_with("rva ") {
+    let (effective_mode, expr) = if lower.starts_with("rva:") || lower.starts_with("rva ") {
         (crate::goto_dialog::GotoMode::Rva, trimmed[4..].trim())
     } else if lower.starts_with("r:") {
         (crate::goto_dialog::GotoMode::Rva, trimmed[2..].trim())
@@ -318,8 +316,9 @@ pub fn resolve_goto_target(
     let has_keyword = expr_lower.contains("base") || expr_lower.contains("oep") || expr_lower.contains("cur");
     let is_relative = (expr.starts_with('+') || expr.starts_with('-')) && !has_keyword;
 
-    if is_relative && effective_mode != crate::goto_dialog::GotoMode::Rva {
-        if let Some(delta) = eval_address_signed_expression(app, expr) {
+    if is_relative && effective_mode != crate::goto_dialog::GotoMode::Rva
+        && let Some(delta) = eval_address_signed_expression(app, expr)
+    {
             let cur = app.hex_view.offset as i64;
             let target = cur.wrapping_add(delta);
             if target >= 0 && (target as usize) < limit {
@@ -331,7 +330,6 @@ pub fn resolve_goto_target(
                     &[&format!("{:X}", target)],
                 ));
             }
-        }
     }
 
     let Some(val) = eval_address_expression(app, expr) else {
@@ -359,8 +357,9 @@ pub fn resolve_goto_target(
             }
         }
         crate::goto_dialog::GotoMode::Offset => {
-            let ofs = val as usize;
-            if ofs < limit {
+            if let Ok(ofs) = usize::try_from(val)
+                && ofs < limit
+            {
                 Ok((ofs, format!("file offset 0x{:X}", ofs)))
             } else {
                 Err(crate::i18n::fill(
@@ -370,9 +369,12 @@ pub fn resolve_goto_target(
             }
         }
         crate::goto_dialog::GotoMode::Auto => {
-            let target_offset = address_to_offset(app, val).unwrap_or(val as usize);
-            if target_offset < limit {
-                Ok((target_offset, format!("address 0x{:X} (offset 0x{:X})", val, target_offset)))
+            let target_offset = address_to_offset(app, val)
+                .or_else(|| usize::try_from(val).ok());
+            if let Some(ofs) = target_offset
+                && ofs < limit
+            {
+                Ok((ofs, format!("address 0x{:X} (offset 0x{:X})", val, ofs)))
             } else {
                 Err(crate::i18n::fill(
                     crate::i18n::M::ErrAddressOutOfBounds.tr(app.config.lang),
@@ -436,7 +438,7 @@ fn quote_colour_literals(line: &str) -> String {
     let mut in_double_quote = false;
 
     while !rest.is_empty() {
-        if let Some(special_idx) = rest.find(|c| c == '\'' || c == '"' || c == '#') {
+        if let Some(special_idx) = rest.find(['\'', '"', '#']) {
             let (prefix, after) = rest.split_at(special_idx);
             out.push_str(prefix);
             let ch = after.chars().next().unwrap();
@@ -493,6 +495,20 @@ fn quote_colour_literals(line: &str) -> String {
     out
 }
 
+fn resolve_relative_to_current_file(app: &App, path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let current_path = std::path::Path::new(&app.file_info.path);
+    if let Some(parent) = current_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        parent.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn parse_command(app: &mut App, cmdline_raw: &str) {
     let raw_trimmed = cmdline_raw.trim().trim_start_matches(':').trim();
     if let Some(expr_raw) = raw_trimmed.strip_prefix('?') {
@@ -540,18 +556,7 @@ pub fn parse_command(app: &mut App, cmdline_raw: &str) {
         if let Some(target_filename) = rest.strip_prefix("save ").or_else(|| rest.strip_prefix("save\t")) {
             let target_filename = target_filename.trim().trim_matches('"').trim_matches('\'');
             let target_path = std::path::Path::new(target_filename);
-            let resolved_path = if target_path.is_absolute() {
-                target_path.to_path_buf()
-            } else {
-                let current_path = std::path::Path::new(&app.file_info.path);
-                if let Some(parent) = current_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    parent.join(target_path)
-                } else {
-                    target_path.to_path_buf()
-                }
-            };
+            let resolved_path = resolve_relative_to_current_file(app, target_path);
 
             let content = app.logs.join("\n");
             match std::fs::write(&resolved_path, content) {
@@ -569,16 +574,7 @@ pub fn parse_command(app: &mut App, cmdline_raw: &str) {
             return;
         } else if rest.eq_ignore_ascii_case("save") {
             let target_path = std::path::Path::new(DEFAULT_LOG_FILENAME);
-            let resolved_path = {
-                let current_path = std::path::Path::new(&app.file_info.path);
-                if let Some(parent) = current_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    parent.join(target_path)
-                } else {
-                    target_path.to_path_buf()
-                }
-            };
+            let resolved_path = resolve_relative_to_current_file(app, target_path);
 
             let content = app.logs.join("\n");
             match std::fs::write(&resolved_path, content) {
@@ -676,20 +672,7 @@ pub fn parse_command(app: &mut App, cmdline_raw: &str) {
                         app.write_to_file()
                     } else {
                         let path_input = std::path::Path::new(fname_clean);
-                        let target_path = if path_input.is_absolute() {
-                            path_input.to_path_buf()
-                        } else {
-                            let current_path = std::path::Path::new(&app.file_info.path);
-                            if let Some(parent) = current_path.parent() {
-                                if !parent.as_os_str().is_empty() {
-                                    parent.join(path_input)
-                                } else {
-                                    path_input.to_path_buf()
-                                }
-                            } else {
-                                path_input.to_path_buf()
-                            }
-                        };
+                        let target_path = resolve_relative_to_current_file(app, path_input);
                         app.write_to_file_as(&target_path)
                     }
                 } else {
@@ -714,20 +697,7 @@ pub fn parse_command(app: &mut App, cmdline_raw: &str) {
                         app.write_to_file()
                     } else {
                         let path_input = std::path::Path::new(fname_clean);
-                        let target_path = if path_input.is_absolute() {
-                            path_input.to_path_buf()
-                        } else {
-                            let current_path = std::path::Path::new(&app.file_info.path);
-                            if let Some(parent) = current_path.parent() {
-                                if !parent.as_os_str().is_empty() {
-                                    parent.join(path_input)
-                                } else {
-                                    path_input.to_path_buf()
-                                }
-                            } else {
-                                path_input.to_path_buf()
-                            }
-                        };
+                        let target_path = resolve_relative_to_current_file(app, path_input);
                         app.write_to_file_as(&target_path)
                     }
                 } else {
@@ -751,20 +721,7 @@ pub fn parse_command(app: &mut App, cmdline_raw: &str) {
                     command_error(app, M::ErrFilenameRequiredForWb.tr(app.config.lang).to_string());
                 } else {
                     let path_input = std::path::Path::new(fname_clean);
-                    let target_path = if path_input.is_absolute() {
-                        path_input.to_path_buf()
-                    } else {
-                        let current_path = std::path::Path::new(&app.file_info.path);
-                        if let Some(parent) = current_path.parent() {
-                            if !parent.as_os_str().is_empty() {
-                                parent.join(path_input)
-                            } else {
-                                path_input.to_path_buf()
-                            }
-                        } else {
-                            path_input.to_path_buf()
-                        }
-                    };
+                    let target_path = resolve_relative_to_current_file(app, path_input);
 
                     match app.write_block_to_file(&target_path) {
                         Ok(_) => {
@@ -854,7 +811,10 @@ pub fn parse_command(app: &mut App, cmdline_raw: &str) {
                                 return;
                             }
                             let max = if app.screen.width > 0 {
-                                crate::util::max_bytes_per_line(app.screen.width)
+                                let addr_w = app.get_addr_col_width();
+                                let dual_enc = app.hex_view.enc2_table.is_some();
+                                let scrollbar = app.config.scrollbar;
+                                crate::util::max_bytes_per_line_for(app.screen.width, addr_w, dual_enc, scrollbar)
                             } else {
                                 MAX_BYTES_PER_LINE_FALLBACK
                             };
@@ -864,8 +824,11 @@ pub fn parse_command(app: &mut App, cmdline_raw: &str) {
                         } else if val == "auto" {
                             app.config.hex_mode_bytes_per_line_auto = true;
                             if app.screen.width > 0 {
+                                let addr_w = app.get_addr_col_width();
+                                let dual_enc = app.hex_view.enc2_table.is_some();
+                                let scrollbar = app.config.scrollbar;
                                 app.config.hex_mode_bytes_per_line =
-                                    crate::util::max_bytes_per_line(app.screen.width);
+                                    crate::util::max_bytes_per_line_for(app.screen.width, addr_w, dual_enc, scrollbar);
                             }
                             App::log(app, "Bytes per line: auto".to_string());
                         } else {
@@ -1057,16 +1020,12 @@ pub fn parse_command(app: &mut App, cmdline_raw: &str) {
 
                             app.config.theme = crate::themes::load_theme_or_fallback(clean_val);
                             app.config.theme.name = clean_val.to_string();
-                            if !app.loading_initfile {
-                                app.save_initfile();
-                            }
-                            
+
                             match crate::disasm::theme::disasm_theme_from_file(clean_val) {
                                 Some(dt) => {
                                     app.config.disasm_theme = dt;
                                     if !app.loading_initfile {
                                         crate::disasm::theme::save_disasm_theme(&app.config.disasm_theme);
-                                        app.save_initfile();
                                     }
                                     App::log(
                                         app,
@@ -1084,14 +1043,18 @@ pub fn parse_command(app: &mut App, cmdline_raw: &str) {
                                     ),
                                 ),
                             }
-                            app.dialog_renderer = None;
+                            if !app.loading_initfile {
+                                app.save_initfile();
+                            }
                         }
+                        app.dialog_renderer = None;
                     }
                     "bitness" | "bits" => {
                         match value.as_deref().map(str::trim) {
                             Some("auto") | Some("") | None => {
                                 app.config.bitness_override = None;
                                 app.view_generation = app.view_generation.wrapping_add(1);
+                                app.bump_file_generation();
                                 let label = app.describe_bitness();
                                 App::log(app, format!("Decoding width: {}", label));
                                 app.dialog_renderer = None;
@@ -1100,6 +1063,7 @@ pub fn parse_command(app: &mut App, cmdline_raw: &str) {
                                 Ok(bits) if App::BITNESS_CHOICES.contains(&bits) => {
                                     app.config.bitness_override = Some(bits);
                                     app.view_generation = app.view_generation.wrapping_add(1);
+                                    app.bump_file_generation();
                                     let label = app.describe_bitness();
                                     App::log(app, format!("Decoding width: {}", label));
                                     app.dialog_renderer = None;
@@ -1403,7 +1367,9 @@ pub fn parse_command(app: &mut App, cmdline_raw: &str) {
                                         target,
                                         color,
                                     );
-                                    crate::disasm::theme::save_disasm_theme(&app.config.disasm_theme);
+                                    if !app.loading_initfile {
+                                        crate::disasm::theme::save_disasm_theme(&app.config.disasm_theme);
+                                    }
                                     app.view_generation = app.view_generation.wrapping_add(1);
                                     app.dialog_renderer = None;
                                 }
@@ -1644,8 +1610,7 @@ pub fn command_events(app: &mut App, event: &Event) -> Result<bool> {
                 {
                     let text_clean: String = text
                         .replace("\r\n", " ")
-                        .replace('\n', " ")
-                        .replace('\r', " ");
+                        .replace(['\n', '\r'], " ");
                     let text_clean = text_clean.trim();
                     if let Some((s, e)) = get_selection(app, cur, len) {
                         chars.drain(s..e);

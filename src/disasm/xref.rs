@@ -1,4 +1,4 @@
-use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter, OpKind};
+use iced_x86::{Decoder, DecoderOptions, Formatter, OpKind};
 use crate::app::App;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,11 +57,7 @@ pub fn find_xrefs(app: &App, target_va: u64) -> Vec<XrefItem> {
 
     let bitness = app.bitness();
 
-    let mut formatter = IntelFormatter::new();
-    formatter.options_mut().set_first_operand_char_index(0);
-    formatter.options_mut().set_hex_prefix("0x");
-    formatter.options_mut().set_hex_suffix("");
-    formatter.options_mut().set_leading_zeroes(false);
+    let mut formatter = crate::disasm::make_formatter(false);
 
     let mut raw_text = String::new();
     let mut code_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -112,6 +108,40 @@ pub fn find_xrefs(app: &App, target_va: u64) -> Vec<XrefItem> {
                 if target == target_va {
                     is_match = true;
                     ref_type = XrefType::Jcc;
+                }
+            }
+            iced_x86::FlowControl::IndirectCall => {
+                if instr.is_ip_rel_memory_operand() && instr.ip_rel_memory_address() == target_va {
+                    is_match = true;
+                    ref_type = XrefType::Call;
+                } else {
+                    for op in 0..instr.op_count() {
+                        if instr.op_kind(op) == OpKind::Memory {
+                            let disp = instr.memory_displacement64();
+                            if disp != 0 && app.rebase_va(disp) == target_va {
+                                is_match = true;
+                                ref_type = XrefType::Call;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            iced_x86::FlowControl::IndirectBranch => {
+                if instr.is_ip_rel_memory_operand() && instr.ip_rel_memory_address() == target_va {
+                    is_match = true;
+                    ref_type = XrefType::Jmp;
+                } else {
+                    for op in 0..instr.op_count() {
+                        if instr.op_kind(op) == OpKind::Memory {
+                            let disp = instr.memory_displacement64();
+                            if disp != 0 && app.rebase_va(disp) == target_va {
+                                is_match = true;
+                                ref_type = XrefType::Jmp;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -189,11 +219,13 @@ pub fn find_xrefs(app: &App, target_va: u64) -> Vec<XrefItem> {
 /// Anchored on the first byte with `memchr`, so the common case - a value that
 /// barely occurs - costs one pass over the bytes rather than eight comparisons per
 /// offset.
-fn find_qword(haystack: &[u8], value: u64) -> Vec<usize> {
+fn find_qword(haystack: &[u8], value: u64, limit: usize) -> Vec<usize> {
     let needle = value.to_le_bytes();
     let mut hits = Vec::new();
     let mut from = 0usize;
-    while let Some(pos) = memchr::memchr(needle[0], &haystack[from..]) {
+    while hits.len() < limit
+        && let Some(pos) = memchr::memchr(needle[0], &haystack[from..])
+    {
         let at = from + pos;
         if at + 8 <= haystack.len() && haystack[at..at + 8] == needle {
             hits.push(at);
@@ -204,11 +236,13 @@ fn find_qword(haystack: &[u8], value: u64) -> Vec<usize> {
 }
 
 /// As [`find_qword`], for a little-endian `u32`.
-fn find_dword(haystack: &[u8], value: u32) -> Vec<usize> {
+fn find_dword(haystack: &[u8], value: u32, limit: usize) -> Vec<usize> {
     let needle = value.to_le_bytes();
     let mut hits = Vec::new();
     let mut from = 0usize;
-    while let Some(pos) = memchr::memchr(needle[0], &haystack[from..]) {
+    while hits.len() < limit
+        && let Some(pos) = memchr::memchr(needle[0], &haystack[from..])
+    {
         let at = from + pos;
         if at + 4 <= haystack.len() && haystack[at..at + 4] == needle {
             hits.push(at);
@@ -241,12 +275,13 @@ fn find_data_references(app: &App, target_va: u64, buffer: &[u8], items: &mut Ve
         seen.insert(i.offset);
     }
 
+    let original_target = app.unrebase_va(target_va);
     for section in crate::disasm::sections::xref_sections(app, buffer.len()) {
         let bytes = &buffer[section.start..section.end];
 
         if is_64 || target_va > u32::MAX as u64 {
-            let original_target = app.unrebase_va(target_va);
-            for at in find_qword(bytes, original_target) {
+            let remaining = MAX_XREF_ITEMS.saturating_sub(items.len());
+            for at in find_qword(bytes, original_target, remaining) {
                 let offset = section.start + at;
                 if seen.insert(offset) {
                     items.push(XrefItem {
@@ -261,21 +296,21 @@ fn find_data_references(app: &App, target_va: u64, buffer: &[u8], items: &mut Ve
                 }
             }
         }
-        if !is_64 {
-            let original_target = app.unrebase_va(target_va);
-            if let Ok(target_u32) = u32::try_from(original_target) {
-                for at in find_dword(bytes, target_u32) {
-                    let offset = section.start + at;
-                    if seen.insert(offset) {
-                        items.push(XrefItem {
-                            offset,
-                            va: app.get_va(offset),
-                            ref_type: XrefType::Ptr,
-                            instr_text: format!("dword 0x{:X}", target_va),
-                        });
-                        if items.len() >= MAX_XREF_ITEMS {
-                            return;
-                        }
+        if !is_64
+            && let Ok(target_u32) = u32::try_from(original_target)
+        {
+            let remaining = MAX_XREF_ITEMS.saturating_sub(items.len());
+            for at in find_dword(bytes, target_u32, remaining) {
+                let offset = section.start + at;
+                if seen.insert(offset) {
+                    items.push(XrefItem {
+                        offset,
+                        va: app.get_va(offset),
+                        ref_type: XrefType::Ptr,
+                        instr_text: format!("dword 0x{:X}", target_va),
+                    });
+                    if items.len() >= MAX_XREF_ITEMS {
+                        return;
                     }
                 }
             }
@@ -283,7 +318,8 @@ fn find_data_references(app: &App, target_va: u64, buffer: &[u8], items: &mut Ve
 
         // A zero or tiny RVA would match every small integer in the file.
         if let Some(rva) = target_rva.filter(|r| *r >= 0x1000) {
-            for at in find_dword(bytes, rva) {
+            let remaining = MAX_XREF_ITEMS.saturating_sub(items.len());
+            for at in find_dword(bytes, rva, remaining) {
                 let offset = section.start + at;
                 if seen.insert(offset) {
                     items.push(XrefItem {
@@ -453,15 +489,15 @@ mod xref_tests {
         buf[21..29].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
         buf[32..40].copy_from_slice(&0x1122_3344_5566_7799u64.to_le_bytes());
 
-        assert_eq!(find_qword(&buf, 0x1122_3344_5566_7788), vec![8, 21]);
-        assert!(find_qword(&buf, 0xDEAD_BEEF_DEAD_BEEF).is_empty());
+        assert_eq!(find_qword(&buf, 0x1122_3344_5566_7788, 16), vec![8, 21]);
+        assert!(find_qword(&buf, 0xDEAD_BEEF_DEAD_BEEF, 16).is_empty());
 
         let mut dbuf = vec![0u8; 16];
         dbuf[4..8].copy_from_slice(&0x0009_0188u32.to_le_bytes());
-        assert_eq!(find_dword(&dbuf, 0x0009_0188), vec![4]);
+        assert_eq!(find_dword(&dbuf, 0x0009_0188, 16), vec![4]);
         // A match must not be reported when it would run past the end.
         let short = 0x0009_0188u32.to_le_bytes()[..3].to_vec();
-        assert!(find_dword(&short, 0x0009_0188).is_empty());
+        assert!(find_dword(&short, 0x0009_0188, 16).is_empty());
     }
 
     /// A 64-bit pointer stored in a data section is reported.

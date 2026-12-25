@@ -44,6 +44,10 @@ pub struct FileInfo {
     /// (zero-copy, unchanged from before). `None` means "no extension
     /// staged".
     combined_cache: Option<Vec<u8>>,
+    /// True when the file was shrunk below its physical length and then extended
+    /// again, so saving must rewrite the full `combined_cache` rather than
+    /// appending to the old physical EOF and truncating.
+    pub needs_full_rewrite: bool,
 }
 
 impl FileInfo {
@@ -99,7 +103,8 @@ impl FileInfo {
     /// (not just recording an edit) requires materializing the extra bytes
     /// here instead.
     pub fn reopen_mmap(&mut self) -> io::Result<()> {
-        if self.path.is_empty() {
+        if self.path.is_empty() || self.size == 0 {
+            self.mmap = None;
             return Ok(());
         }
         match MemoryMappedFile::builder(&self.path).mode(MmapMode::ReadOnly).open() {
@@ -120,7 +125,8 @@ impl FileInfo {
             Some(c) => c,
             None => match self.mmap.as_ref() {
                 Some(mmap) => {
-                    let mmap_slice = mmap.as_slice_bytes(0, mmap.len()).unwrap_or(&[]);
+                    let len = (self.size as u64).min(mmap.len());
+                    let mmap_slice = mmap.as_slice_bytes(0, len).unwrap_or(&[]);
                     let mut v = Vec::new();
                     if v.try_reserve(mmap_slice.len() + bytes.len()).is_err() {
                         return Err("Memory allocation failed (out of memory)".to_string());
@@ -131,6 +137,10 @@ impl FileInfo {
                 None => Vec::new(),
             },
         };
+
+        if combined.len() < self.physical_len() {
+            self.needs_full_rewrite = true;
+        }
 
         if combined.try_reserve(bytes.len()).is_err() {
             self.combined_cache = Some(combined);
@@ -174,6 +184,7 @@ impl FileInfo {
     fn clear_staged_extension(&mut self) {
         self.staged_extension.clear();
         self.combined_cache = None;
+        self.needs_full_rewrite = false;
     }
 
     /// Records that the staged bytes are now on disk, without dropping them from
@@ -192,9 +203,77 @@ impl FileInfo {
     fn mark_extension_written(&mut self) {
         self.staged_extension.clear();
     }
+
+    /// Opens a file into a standalone `FileInfo` (used by Diff Mode panes).
+    pub fn open_from_path(filepath: &str, read_only: bool) -> io::Result<Self> {
+        let path = Path::new(filepath);
+        let meta = path.metadata()?;
+
+        let (is_ro, is_running) = if read_only {
+            (true, false)
+        } else {
+            match OpenOptions::new().write(true).open(path) {
+                Ok(_) => (false, false),
+                Err(err) => {
+                    let is_sharing_violation = {
+                        #[cfg(windows)]
+                        {
+                            matches!(err.raw_os_error(), Some(32) | Some(33))
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            matches!(err.raw_os_error(), Some(26))
+                        }
+                    };
+                    if is_sharing_violation {
+                        (false, true)
+                    } else {
+                        (true, false)
+                    }
+                }
+            }
+        };
+
+        let mmap = if meta.len() == 0 {
+            None
+        } else {
+            match MemoryMappedFile::builder(path)
+                .mode(MmapMode::ReadOnly)
+                .open()
+            {
+                Ok(m) => Some(m),
+                Err(_) => return Err(io::Error::other(format!("could not open file: {}", filepath))),
+            }
+        };
+
+        let name = path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .map(String::from)
+            .unwrap_or_else(|| filepath.to_string());
+
+        Ok(Self {
+            file: None,
+            path: filepath.to_string(),
+            is_read_only: is_ro,
+            cli_read_only: read_only,
+            is_running_locked: is_running,
+            name,
+            r#type: "RAW",
+            size: meta.len() as usize,
+            mmap,
+            staged_extension: Vec::new(),
+            combined_cache: None,
+            needs_full_rewrite: false,
+        })
+    }
 }
 
 impl App {
+    pub fn bump_file_generation(&mut self) {
+        self.file_generation = NEXT_FILE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn is_executable(&self) -> bool {
         self.header_view.pe.is_some() || self.file_info.r#type.contains("PE") || self.file_info.r#type.contains("ELF")
     }
@@ -204,6 +283,18 @@ impl App {
     pub const ADDR_COL_PADDING: usize = 2;
 
     pub fn get_addr_col_width(&self) -> usize {
+        if self.editor_view == crate::editor::AppView::Diff {
+            if let Some(diff) = &self.diff_view {
+                let max_size = self.file_info.size.max(diff.other.file_info.size) as u64;
+                if max_size > u32::MAX as u64 {
+                    let hex_len = (64 - max_size.leading_zeros())
+                        .div_ceil(4)
+                        .max(Self::ADDR_HEX_DIGITS_64_MIN as u32) as usize;
+                    return hex_len + Self::ADDR_COL_PADDING;
+                }
+            }
+            return Self::ADDR_COL_WIDTH_32;
+        }
         if self.is_64() {
             let max_addr = if self.hex_view.show_va || self.editor_view == crate::editor::AppView::Disasm {
                 let last_offset = self.file_info.size.saturating_sub(1);
@@ -244,8 +335,11 @@ impl App {
             for section in &pe.sections {
                 let section_offset = section.pointer_to_raw_data as usize;
                 let raw_size = section.size_of_raw_data as usize;
-                if raw_size > 0 && offset >= section_offset && offset < section_offset + raw_size {
-                    let rva = section.virtual_address as usize + (offset - section_offset);
+                if raw_size > 0
+                    && offset >= section_offset
+                    && offset < section_offset.saturating_add(raw_size)
+                {
+                    let rva = (section.virtual_address as usize).saturating_add(offset - section_offset);
                     return image_base.wrapping_add(rva as u64);
                 }
             }
@@ -260,8 +354,8 @@ impl App {
                 }
                 let file_offset = ph.p_offset as usize;
                 let file_size = ph.p_filesz as usize;
-                if offset >= file_offset && offset < file_offset + file_size {
-                    let va = ph.p_vaddr + (offset - file_offset) as u64;
+                if offset >= file_offset && offset < file_offset.saturating_add(file_size) {
+                    let va = ph.p_vaddr.wrapping_add((offset - file_offset) as u64);
                     return va.wrapping_add_signed(delta);
                 }
             }
@@ -282,12 +376,12 @@ impl App {
             for section in &pe.sections {
                 let sec_rva = section.virtual_address as u64;
                 let sec_vsize = (section.virtual_size as u64).max(section.size_of_raw_data as u64);
-                if rva >= sec_rva && rva < sec_rva + sec_vsize {
+                if rva >= sec_rva && rva < sec_rva.saturating_add(sec_vsize) {
                     let offset_in_sec = rva - sec_rva;
                     if offset_in_sec >= section.size_of_raw_data as u64 {
                         return None;
                     }
-                    let offset = section.pointer_to_raw_data as u64 + offset_in_sec;
+                    let offset = (section.pointer_to_raw_data as u64).checked_add(offset_in_sec)?;
                     if offset < limit {
                         return Some(offset as usize);
                     }
@@ -321,11 +415,11 @@ impl App {
                 }
                 let p_vaddr = ph.p_vaddr;
                 let p_filesz = ph.p_filesz;
-                if target_va >= p_vaddr && target_va < p_vaddr + ph.p_memsz.max(p_filesz) {
-                    if target_va >= p_vaddr + p_filesz {
+                if target_va >= p_vaddr && target_va < p_vaddr.saturating_add(ph.p_memsz.max(p_filesz)) {
+                    if target_va >= p_vaddr.saturating_add(p_filesz) {
                         return None;
                     }
-                    let offset = ph.p_offset + (target_va - p_vaddr);
+                    let offset = ph.p_offset.checked_add(target_va - p_vaddr)?;
                     if offset < limit {
                         return Some(offset as usize);
                     }
@@ -367,7 +461,7 @@ impl App {
         if let Some(elf) = &self.header_view.elf {
             let old_base = self.header_image_base();
             let target_va = if self.is_in_image(va, image_base) {
-                va.wrapping_add_signed(-self.rebase_delta())
+                va.wrapping_add_signed(self.rebase_delta().wrapping_neg())
             } else if self.image_base_override.is_some() && self.is_in_image(va, old_base) {
                 va
             } else {
@@ -379,11 +473,11 @@ impl App {
                 }
                 let p_vaddr = ph.p_vaddr;
                 let p_filesz = ph.p_filesz;
-                if target_va >= p_vaddr && target_va < p_vaddr + ph.p_memsz.max(p_filesz) {
-                    if target_va >= p_vaddr + p_filesz {
+                if target_va >= p_vaddr && target_va < p_vaddr.saturating_add(ph.p_memsz.max(p_filesz)) {
+                    if target_va >= p_vaddr.saturating_add(p_filesz) {
                         return None;
                     }
-                    let offset = ph.p_offset + (target_va - p_vaddr);
+                    let offset = ph.p_offset.checked_add(target_va - p_vaddr)?;
                     if offset < limit {
                         return Some(offset as usize);
                     }
@@ -464,10 +558,10 @@ impl App {
                         let start = (strtab.sh_offset as usize).saturating_add(sec.sh_name);
                         if let Some(tail) = buf.get(start..) {
                             let end = tail.iter().position(|b| *b == 0).unwrap_or(tail.len());
-                            if let Ok(name) = std::str::from_utf8(&tail[..end]) {
-                                if !name.is_empty() {
-                                    return Some(name.to_string());
-                                }
+                            if let Ok(name) = std::str::from_utf8(&tail[..end])
+                                && !name.is_empty()
+                            {
+                                return Some(name.to_string());
                             }
                         }
                     }
@@ -638,6 +732,15 @@ impl App {
             return pe.optional_header.map(|opt| opt.windows_fields.image_base).unwrap_or(default_base);
         }
         if let Some(elf) = &self.header_view.elf {
+            let load_base = elf
+                .phdrs
+                .iter()
+                .filter(|ph| ph.p_type == goblin::elf::program_header::PT_LOAD)
+                .map(|ph| ph.p_vaddr)
+                .min();
+            if let Some(base) = load_base {
+                return base;
+            }
             let is_64 = elf.header.e_ident[goblin::elf::header::EI_CLASS] == goblin::elf::header::ELFCLASS64;
             return if is_64 { 0x00400000 } else { 0x08048000 };
         }
@@ -658,7 +761,7 @@ impl App {
             }
             let sec_max = pe.sections
                 .iter()
-                .map(|s| s.virtual_address as u64 + (s.virtual_size as u64).max(s.size_of_raw_data as u64))
+                .map(|s| (s.virtual_address as u64).saturating_add((s.virtual_size as u64).max(s.size_of_raw_data as u64)))
                 .max()
                 .unwrap_or(0);
             let opt_size = pe.optional_header.map(|opt| opt.windows_fields.size_of_image as u64).unwrap_or(0);
@@ -705,7 +808,7 @@ impl App {
         }
         let new_base = self.get_image_base();
         if self.is_in_image(addr, new_base) {
-            addr.wrapping_add_signed(-delta)
+            addr.wrapping_add_signed(delta.wrapping_neg())
         } else {
             addr
         }
@@ -715,16 +818,18 @@ impl App {
         if let Some(pe) = &self.header_view.pe {
             let image_base = self.get_image_base();
             let entry_rva = pe.optional_header.map(|opt| opt.standard_fields.address_of_entry_point).unwrap_or(0);
-            return image_base + entry_rva as u64;
+            return image_base.wrapping_add(entry_rva as u64);
         }
         if let Some(elf) = &self.header_view.elf {
-            return elf.header.e_entry;
+            return elf.header.e_entry.wrapping_add_signed(self.rebase_delta());
         }
         0
     }
 
 
 }
+
+static NEXT_FILE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Size of one PE section-table entry on disk, used to bound how many entries
 /// we are willing to parse from an attacker-controlled `number_of_sections`.
@@ -993,6 +1098,7 @@ pub struct App {
     /// Not written by the interface any more: the F6 box filters the scanned list
     /// instead, which cannot leave the window stuck on an empty result. Kept because
     /// `load_strings` still honours it for a programmatic caller.
+    #[allow(dead_code)]
     pub string_regex: String,
     pub strings: Vec<FoundString>,
     pub text_view: TextView,
@@ -1014,6 +1120,9 @@ pub struct App {
     /// Input backing the Set Image Base dialog.
     pub base_input: Input,
     pub base_selection_all: bool,
+    /// Input backing the Save File dialog (Ctrl+S).
+    pub save_input: Input,
+    pub save_anchor: Option<usize>,
     /// Virtual address of each PE import-table slot mapped to `DLL.Function`.
     ///
     /// Built once when the file is opened and read by the disassembly view, which
@@ -1029,11 +1138,22 @@ pub struct App {
     /// position with no pending edits produced an identical key and the previous
     /// file's disassembly was rendered from cache.
     pub view_generation: u64,
+    /// Incremented only when the file layout, loaded image, image base, or
+    /// decoding bitness changes (NOT on byte edits/comments/encoding toggles).
+    /// Used by heavy caches (`PDATA_CACHE`, `CALL_TARGETS_CACHE`) so editing a
+    /// single byte does not clone and disassemble the entire binary on every frame.
+    pub file_generation: u64,
+    /// True when the current file's existing annotation database failed to load
+    /// (corrupt TOML, oversized, or I/O error). Prevents `save_database` from
+    /// deleting or overwriting the unreadable sidecar on exit.
+    pub database_load_failed: bool,
     /// Result dialog that was last jumped out of, so Alt+Left can bring it back
     /// with its results instead of re-running the scan.
     pub last_result: Option<UIState>,
     /// Where Alt+Left was pressed from, for Alt+Right to return to.
     pub result_return: Option<(AppView, usize)>,
+    /// Dual-file binary diff & edit session (active when 2 files are opened via CLI).
+    pub diff_view: Option<crate::diff::DiffView>,
 }
 
 impl App {
@@ -1143,16 +1263,43 @@ impl App {
             image_base_override: None,
             base_input: Input::default(),
             base_selection_all: false,
+            save_input: Input::default(),
+            save_anchor: None,
             import_labels: std::collections::HashMap::new(),
             view_generation: 0,
+            file_generation: NEXT_FILE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            database_load_failed: false,
             last_result: None,
             result_return: None,
+            diff_view: None,
         }
     }
 
     pub fn open_file_dialog(&mut self) {
         let cur_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         self.file_dialog = crate::file_dialog::FileDialogState::new(cur_dir);
+        self.state = UIState::DialogFileDialog;
+        self.dialog_renderer = Some(crate::file_dialog::draw_file_dialog);
+    }
+
+    /// Opens the File Dialog in "Compare With File" mode (Ctrl+F9), starting in the
+    /// current file's directory when available.
+    pub fn open_compare_file_dialog(&mut self) {
+        if self.file_info.path.is_empty() {
+            self.open_file_dialog();
+            return;
+        }
+        let start_dir = Path::new(&self.file_info.path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.exists())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+            });
+        self.file_dialog = crate::file_dialog::FileDialogState::new_with_mode(
+            start_dir,
+            crate::file_dialog::FileDialogMode::Compare,
+        );
         self.state = UIState::DialogFileDialog;
         self.dialog_renderer = Some(crate::file_dialog::draw_file_dialog);
     }
@@ -1177,7 +1324,7 @@ impl App {
     /// values. That looks exactly like the edit having been ignored, so it is
     /// reported.
     pub fn update_file_headers_scoped(&mut self, scope: HeaderScope) {
-        if self.file_info.size == 0 {
+        if self.editor_view == crate::editor::AppView::Diff || self.file_info.size == 0 {
             return;
         }
 
@@ -1203,6 +1350,11 @@ impl App {
                     .to_string(),
             );
             crate::beep!();
+        } else if parsed_kind && had_pe
+            && let Some(pe) = self.header_view.pe.as_ref()
+        {
+            let base = self.get_image_base();
+            self.import_labels = crate::disasm::imports::build_labels(pe, base);
         }
     }
 
@@ -1307,7 +1459,7 @@ impl App {
 
     /// this function tries to identify a file type; this is a boilerplate implementation.
     /// this function tries to identify a file type; this is a boilerplate implementation.
-    fn id_file(&mut self) {
+    pub(crate) fn id_file(&mut self) {
         // Sniffing runs against a borrowed buffer and returns owned results, so
         // opening a file no longer copies the whole thing onto the heap first.
         match self.with_effective_buffer(identify_buffer) {
@@ -1369,27 +1521,30 @@ impl App {
                 }
             }
         };
+        let new_mmap = if meta.len() == 0 {
+            None
+        } else {
+            match MemoryMappedFile::builder(path)
+                .mode(MmapMode::ReadOnly)
+                .open()
+            {
+                Ok(m) => Some(m),
+                Err(_) => return Err(std::io::Error::other("could not open file")),
+            }
+        };
+
         self.file_info.is_read_only = is_ro;
         self.file_info.cli_read_only = read_only;
         self.file_info.is_running_locked = is_running;
         self.file_info.file = None;
+        self.file_info.mmap = new_mmap;
 
-        // We map it on memory readonly as changed to mapped memory also changes it on disk
-        if let Ok(mmap) = MemoryMappedFile::builder(path)
-            .mode(MmapMode::ReadOnly)
-            .open()
-        {
-            self.file_info.mmap = Some(mmap);
-        } else {
-            return Err(std::io::Error::other("could not open file"));
-        }
-
-        if let Some(f) = path.file_name()
-            && let Some(fname) = f.to_str()
-        {
-            self.file_info.name = String::from(fname);
-            self.file_info.path = String::from(filepath);
-        }
+        self.file_info.name = path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .map(String::from)
+            .unwrap_or_else(|| String::from(filepath));
+        self.file_info.path = String::from(filepath);
 
         self.file_info.clear_staged_extension();
         self.file_info.size = meta.len() as usize;
@@ -1407,6 +1562,7 @@ impl App {
 
         // Invalidates every cache keyed on "which file is this".
         self.view_generation = self.view_generation.wrapping_add(1);
+        self.bump_file_generation();
 
         // The parsed image has to be cleared, not just overwritten: `id_file`
         // only ever assigns `Some(..)`, and for a non-executable it sets just
@@ -1445,9 +1601,22 @@ impl App {
 
         self.goto(initial_offset);
 
-        // try to load a database for this file, but continue otherwise
-        if self.config.database {
-            let _ = self.load_database();
+        // try to load a database for this file, but preserve unreadable sidecars
+        self.database_load_failed = false;
+        if self.config.database
+            && let Err(e) = self.load_database()
+            && self.database_load_failed
+        {
+            App::log(
+                self,
+                format!("Failed to load annotations database (preserving existing file): {}", e),
+            );
+        }
+
+        // Opening a single file exits Diff Mode.
+        self.diff_view = None;
+        if self.editor_view == crate::editor::AppView::Diff {
+            self.editor_view = crate::editor::AppView::Hex;
         }
 
         // If file is not PE/ELF executable, do not allow Disasm view to be active
@@ -1459,6 +1628,17 @@ impl App {
     }
 
     pub fn reload_file(&mut self) -> io::Result<()> {
+        if self.editor_view == crate::editor::AppView::Diff {
+            self.diff_reload_all()?;
+            if let Some(diff) = self.diff_view.as_ref() {
+                let msg = format!(
+                    "Reloaded {} & {}",
+                    self.file_info.name, diff.other.file_info.name
+                );
+                self.info(msg);
+            }
+            return Ok(());
+        }
         let fp = self.file_info.path.clone();
         if fp.is_empty() {
             return Ok(());
@@ -1477,6 +1657,62 @@ impl App {
             }
         }
         self.hex_view.show_va = current_va;
+
+        let message = crate::i18n::fill(
+            crate::i18n::M::FileReloaded.tr(self.config.lang),
+            &[&self.file_info.name, &self.file_info.size.to_string()],
+        );
+        Self::log(self, message);
+        Ok(())
+    }
+
+    /// Re-reads the file from disk after `:w` without resetting session state
+    /// (overrides, search, jump history, in-memory annotations/comments).
+    pub fn reload_after_save(&mut self) -> io::Result<()> {
+        let fp = self.file_info.path.clone();
+        if fp.is_empty() {
+            return Ok(());
+        }
+
+        let path = Path::new(&fp);
+        let meta = path.metadata()?;
+        self.file_info.size = meta.len() as usize;
+        self.file_info.clear_staged_extension();
+
+        if self.file_info.size > 0 {
+            self.file_info.reopen_mmap()?;
+        } else {
+            self.file_info.mmap = None;
+        }
+
+        self.header_view.pe = None;
+        self.header_view.elf = None;
+        self.file_info.r#type = "";
+        self.import_labels.clear();
+
+        if self.file_info.size > 0 {
+            self.id_file();
+        }
+
+        if let Some(pe) = self.header_view.pe.as_ref() {
+            let base = self.get_image_base();
+            self.import_labels = crate::disasm::imports::build_labels(pe, base);
+        }
+
+        self.view_generation = self.view_generation.wrapping_add(1);
+        self.bump_file_generation();
+
+        let max_offset = self.file_info.size.saturating_sub(1);
+        if self.hex_view.offset > max_offset {
+            self.hex_view.offset = max_offset;
+        }
+        if self.reader.page_start > max_offset {
+            self.reader.page_start = max_offset;
+        }
+
+        if self.editor_view == crate::editor::AppView::Disasm {
+            self.align_page_for_view();
+        }
 
         let message = crate::i18n::fill(
             crate::i18n::M::FileReloaded.tr(self.config.lang),
@@ -1532,6 +1768,92 @@ impl App {
         Ok(total_written)
     }
 
+    /// Saves `changed_bytes` into `file_info.path` with optional backup and
+    /// Windows Rename-and-Replace fallback for locked/read-only files.
+    pub(crate) fn save_file_with_edits(
+        file_info: &mut FileInfo,
+        changed_bytes: &std::collections::HashMap<usize, u8>,
+        backup: bool,
+    ) -> io::Result<(usize, Option<String>)> {
+        let path = file_info.path.clone();
+        if path.is_empty() {
+            return Err(io::Error::other("no file loaded"));
+        }
+        if file_info.cli_read_only {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file was opened in read-only mode (--readonly)",
+            ));
+        }
+
+        // Try in-place write when not marked read-only/running-locked.
+        let in_place_res: io::Result<usize> = if file_info.is_read_only || file_info.is_running_locked {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file is read-only or locked",
+            ))
+        } else {
+            match OpenOptions::new().write(true).open(&path) {
+                Ok(file) => {
+                    if backup {
+                        let orig_path = Path::new(&path);
+                        let bak_path = Self::generate_backup_path(orig_path);
+                        std::fs::copy(orig_path, &bak_path).map_err(|e| {
+                            io::Error::new(
+                                e.kind(),
+                                format!("failed to create backup '{}': {}", bak_path.display(), e),
+                            )
+                        })?;
+                    }
+                    Self::flush_changed_bytes(file, changed_bytes)
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+        match in_place_res {
+            Ok(n) => Ok((n, None)),
+            Err(in_place_err) => {
+                // Fallback: Rename & Replace
+                let orig_path = Path::new(&path);
+                if !orig_path.exists() {
+                    return Err(in_place_err);
+                }
+                let old_path = Self::generate_backup_path(orig_path);
+                if std::fs::rename(orig_path, &old_path).is_err() {
+                    return Err(in_place_err);
+                }
+                if let Err(e) = std::fs::copy(&old_path, orig_path) {
+                    let _ = std::fs::rename(&old_path, orig_path);
+                    return Err(e);
+                }
+                let _ = crate::util::make_writable(orig_path);
+                let file = match OpenOptions::new().write(true).open(orig_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(orig_path);
+                        let _ = std::fs::rename(&old_path, orig_path);
+                        return Err(e);
+                    }
+                };
+                match Self::flush_changed_bytes(file, changed_bytes) {
+                    Ok(n) => {
+                        let backup_name = old_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| old_path.to_string_lossy().to_string());
+                        Ok((n, Some(backup_name)))
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(orig_path);
+                        let _ = std::fs::rename(&old_path, orig_path);
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn generate_backup_path(orig_path: &Path) -> std::path::PathBuf {
         let parent = orig_path.parent().unwrap_or_else(|| Path::new(""));
         let file_name = orig_path
@@ -1573,7 +1895,38 @@ impl App {
         if self.config.backup {
             let orig_path = Path::new(&path);
             let bak_path = Self::generate_backup_path(orig_path);
-            let _ = std::fs::copy(orig_path, &bak_path);
+            std::fs::copy(orig_path, &bak_path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to create backup '{}': {}", bak_path.display(), e),
+                )
+            })?;
+        }
+
+        if self.file_info.needs_full_rewrite
+            && let Some(full_buf) = self.file_info.combined_cache.clone()
+        {
+            // Shrink-then-extend modified the base region before EOF; rewrite
+            // the materialized buffer from offset 0 so deleted bytes never
+            // resurrect and the new section payload is preserved.
+            self.file_info.mmap = None;
+            let mut rewrite_file = file;
+            if let Err(e) = rewrite_file
+                .set_len(0)
+                .and_then(|_| rewrite_file.seek(SeekFrom::Start(0)))
+                .and_then(|_| rewrite_file.write_all(&full_buf))
+                .and_then(|_| rewrite_file.flush())
+            {
+                let _ = self.file_info.reopen_mmap();
+                return Err(e);
+            }
+            self.file_info.mark_extension_written();
+            self.file_info.needs_full_rewrite = false;
+            let res = Self::flush_changed_bytes(rewrite_file, &self.hex_view.changed_bytes);
+            if res.is_err() && self.file_info.mmap.is_none() {
+                let _ = self.file_info.reopen_mmap();
+            }
+            return res;
         }
 
         // Grow the file on disk first so `changed_bytes` offsets that fall
@@ -1587,6 +1940,7 @@ impl App {
             // return early, and these bytes are already on disk. Leaving them
             // staged made the next `:w` append the payload a second time.
             self.file_info.mark_extension_written();
+        self.file_info.needs_full_rewrite = false;
         }
 
         let cur_phys_len = self.file_info.physical_len();
@@ -1625,24 +1979,45 @@ impl App {
         }
 
         // If the original file had read-only attributes on disk, ensure replacement is writable
-        if let Ok(metadata) = std::fs::metadata(orig_path) {
-            let mut perms = metadata.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = std::fs::set_permissions(orig_path, perms);
-            }
-        }
+        let _ = crate::util::make_writable(orig_path);
 
-        // 4. If there is a staged extension, append it
-        if !self.file_info.staged_extension.is_empty() {
-            if let Ok(mut ext_file) = OpenOptions::new().append(true).open(orig_path) {
-                if let Err(e) = ext_file.write_all(&self.file_info.staged_extension) {
+        // 4. If shrunk-then-extended, rewrite the full materialized buffer;
+        //    otherwise append any staged extension.
+        if self.file_info.needs_full_rewrite
+            && let Some(full_buf) = self.file_info.combined_cache.as_deref()
+        {
+            let mut rewrite_file = match OpenOptions::new().write(true).truncate(true).open(orig_path) {
+                Ok(f) => f,
+                Err(e) => {
                     let _ = std::fs::remove_file(orig_path);
                     let _ = std::fs::rename(&old_path, orig_path);
                     return Err(e);
                 }
-                let _ = ext_file.flush();
-                self.file_info.mark_extension_written();
+            };
+            if let Err(e) = rewrite_file.write_all(full_buf).and_then(|_| rewrite_file.flush()) {
+                drop(rewrite_file);
+                let _ = std::fs::remove_file(orig_path);
+                let _ = std::fs::rename(&old_path, orig_path);
+                return Err(e);
+            }
+        } else if !self.file_info.staged_extension.is_empty() {
+            let mut ext_file = match OpenOptions::new().append(true).open(orig_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = std::fs::remove_file(orig_path);
+                    let _ = std::fs::rename(&old_path, orig_path);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = ext_file.write_all(&self.file_info.staged_extension) {
+                let _ = std::fs::remove_file(orig_path);
+                let _ = std::fs::rename(&old_path, orig_path);
+                return Err(e);
+            }
+            if let Err(e) = ext_file.flush() {
+                let _ = std::fs::remove_file(orig_path);
+                let _ = std::fs::rename(&old_path, orig_path);
+                return Err(e);
             }
         }
 
@@ -1671,6 +2046,9 @@ impl App {
             }
         };
 
+        self.file_info.mark_extension_written();
+        self.file_info.needs_full_rewrite = false;
+
         let backup_name = old_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1681,6 +2059,32 @@ impl App {
 
     /// write what's cached to the actual file
     pub fn write_to_file(&mut self) -> io::Result<()> {
+        if self.editor_view == crate::editor::AppView::Diff {
+            let results = self.diff_save_all()?;
+            if results.is_empty() {
+                let msg = crate::i18n::fill(
+                    crate::i18n::M::DoneBytesWritten.tr(self.config.lang),
+                    &["0"],
+                );
+                self.info(msg);
+                return Ok(());
+            }
+            let summary: Vec<String> = results
+                .iter()
+                .map(|(name, n, bak)| {
+                    if let Some(b) = bak {
+                        format!("{} ({}B, backup '{}')", name, n, b)
+                    } else {
+                        format!("{} ({}B)", name, n)
+                    }
+                })
+                .collect();
+            let msg = format!("Saved: {}", summary.join(", "));
+            self.log(msg.clone());
+            self.info(msg);
+            return Ok(());
+        }
+
         if self.file_info.path.is_empty() {
             return Err(io::Error::other("no file loaded"));
         }
@@ -1702,7 +2106,7 @@ impl App {
                 self.hex_view.redo_history.clear();
                 self.file_info.is_read_only = false;
                 self.file_info.is_running_locked = false;
-                self.reload_file()?;
+                self.reload_after_save()?;
                 self.info(msg);
                 Ok(())
             }
@@ -1728,7 +2132,7 @@ impl App {
                         self.hex_view.redo_history.clear();
                         self.file_info.is_read_only = false;
                         self.file_info.is_running_locked = false;
-                        self.reload_file()?;
+                        self.reload_after_save()?;
                         self.info(msg);
                         Ok(())
                     }
@@ -1752,6 +2156,61 @@ impl App {
 
     /// write modified contents to a new target file path (Save As)
     pub fn write_to_file_as(&mut self, target_path: &Path) -> io::Result<()> {
+        if self.editor_view == crate::editor::AppView::Diff {
+            if self.file_info.path.is_empty() {
+                return Err(io::Error::other("no file loaded"));
+            }
+            let orig_path = Path::new(&self.file_info.path);
+            if orig_path.exists()
+                && let Ok(orig_canon) = orig_path.canonicalize()
+                && let Ok(target_canon) = target_path.canonicalize()
+                && orig_canon == target_canon
+            {
+                return self.write_to_file();
+            }
+            if let Some(diff) = self.diff_view.as_ref()
+                && !diff.other.file_info.path.is_empty()
+                && let Ok(other_canon) = Path::new(&diff.other.file_info.path).canonicalize()
+                && let Ok(target_canon) = target_path.canonicalize()
+                && other_canon == target_canon
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "cannot overwrite the file currently open in the other diff pane",
+                ));
+            }
+            if orig_path.exists() {
+                std::fs::copy(orig_path, target_path)?;
+                let _ = crate::util::make_writable(target_path);
+            } else {
+                std::fs::write(target_path, self.file_info.get_buffer())?;
+            }
+            let file = OpenOptions::new().write(true).open(target_path)?;
+            file.set_len(self.file_info.size as u64)?;
+            let total_written = Self::flush_changed_bytes(file, &self.hex_view.changed_bytes)?;
+
+            let target_str = target_path.to_string_lossy().to_string();
+            let fresh = FileInfo::open_from_path(&target_str, false)?;
+            self.file_info = fresh;
+            self.hex_view.changed_bytes.clear();
+            self.hex_view.disabled_bytes.clear();
+            self.hex_view.changed_history.clear();
+            self.hex_view.redo_history.clear();
+            self.hex_view.nibble_pending = None;
+            self.view_generation = self.view_generation.wrapping_add(1);
+            if let Some(diff) = self.diff_view.as_mut() {
+                diff.diff_cache_valid = false;
+            }
+
+            let msg = crate::i18n::fill(
+                crate::i18n::M::DoneSavedAs.tr(self.config.lang),
+                &[&target_str, &total_written.to_string()],
+            );
+            self.log(msg.clone());
+            self.info(msg);
+            return Ok(());
+        }
+
         if self.file_info.path.is_empty() {
             return Err(io::Error::other("no file loaded"));
         }
@@ -1771,13 +2230,7 @@ impl App {
         if self.file_info.staged_extension.is_empty() && orig_path.exists() {
             std::fs::copy(orig_path, target_path)?;
             // If the original file had read-only attributes, ensure target_path is writable
-            if let Ok(metadata) = std::fs::metadata(target_path) {
-                let mut perms = metadata.permissions();
-                if perms.readonly() {
-                    perms.set_readonly(false);
-                    let _ = std::fs::set_permissions(target_path, perms);
-                }
-            }
+            let _ = crate::util::make_writable(target_path);
         } else {
             let orig_buffer = self.file_info.get_buffer();
             std::fs::write(target_path, orig_buffer)?;
@@ -1908,9 +2361,9 @@ impl App {
         let buffer = self.file_info.get_buffer();
         let mut arr: [u8; N] = buffer.get(offset..end)?.try_into().ok()?;
         if !self.hex_view.changed_bytes.is_empty() {
-            for i in 0..N {
+            for (i, slot) in arr.iter_mut().enumerate().take(N) {
                 if let Some(&b) = self.hex_view.changed_bytes.get(&(offset + i)) {
-                    arr[i] = b;
+                    *slot = b;
                 }
             }
         }
@@ -1953,9 +2406,17 @@ impl App {
         }
         let len = out.len().min(base.len() - offset);
         out[..len].copy_from_slice(&base[offset..offset + len]);
-        for (&ch_off, &byte) in &self.hex_view.changed_bytes {
-            if ch_off >= offset && ch_off < offset + len {
-                out[ch_off - offset] = byte;
+        if len <= self.hex_view.changed_bytes.len() {
+            for (i, slot) in out.iter_mut().enumerate().take(len) {
+                if let Some(&byte) = self.hex_view.changed_bytes.get(&(offset + i)) {
+                    *slot = byte;
+                }
+            }
+        } else {
+            for (&ch_off, &byte) in &self.hex_view.changed_bytes {
+                if ch_off >= offset && ch_off < offset + len {
+                    out[ch_off - offset] = byte;
+                }
             }
         }
         len
@@ -2009,12 +2470,20 @@ impl App {
             None => "none",
         };
 
-        // Executable directory, so `:set enc2` saves the config alongside dezes.exe
-        // rather than in whatever folder the terminal was started in.
-        let dir = crate::util::exe_dir();
-        let path = dir.join(INIT_FILE);
+        // Prefer previously loaded config path (migrating legacy `.dz6init` to
+        // `.dzsrc` so the old file is never overwritten), or default to exe_dir.
+        let path = if let Some(ref loaded_path) = self.initfile_loaded {
+            if loaded_path.file_name().and_then(|n| n.to_str()) == Some(LEGACY_INIT_FILE) {
+                loaded_path.with_file_name(INIT_FILE)
+            } else {
+                loaded_path.clone()
+            }
+        } else {
+            let dir = crate::util::exe_dir();
+            dir.join(INIT_FILE)
+        };
 
-        // Only the three lines this writer owns are replaced; everything else in the
+        // Only the lines this writer owns are replaced; everything else in the
         // file is kept. Writing three lines over the whole file is what deleted a
         // hand-written `set theme grey3` the moment the encoding or the language was
         // changed, and the next launch then came up in the dark theme.
@@ -2024,7 +2493,10 @@ impl App {
         // stop being read without ever having been carried over.
         let existing = std::fs::read_to_string(&path)
             .ok()
-            .or_else(|| std::fs::read_to_string(dir.join(LEGACY_INIT_FILE)).ok());
+            .or_else(|| {
+                let dir = crate::util::exe_dir();
+                std::fs::read_to_string(dir.join(LEGACY_INIT_FILE)).ok()
+            });
 
         // Written as command lines because that's how it's read back:
         // `read_initfile` feeds each line through `parse_command`.
@@ -2036,7 +2508,15 @@ impl App {
             &self.config.theme.name,
             &self.config.disasm_theme.name,
         );
-        if let Err(e) = std::fs::write(&path, content) {
+        if let Err(e) = std::fs::write(&path, &content) {
+            // If writing to original path fails (e.g. read-only exe dir), try home dir
+            if let Some(user_dirs) = directories_next::UserDirs::new() {
+                let home_path = user_dirs.home_dir().join(INIT_FILE);
+                if home_path != path && std::fs::write(&home_path, &content).is_ok() {
+                    self.initfile_loaded = Some(home_path);
+                    return;
+                }
+            }
             self.log(format!("Failed to save config to '{}': {}", path.display(), e));
         }
     }
@@ -2313,9 +2793,11 @@ mod header_reparse_tests {
         Some(app)
     }
 
+    type HeaderSnapshot = (u16, u16, u32, Vec<(u32, u32, u32)>, Option<u64>);
+
     /// A snapshot of everything the Header view reads, for comparing the two
     /// re-parse paths.
-    fn header_snapshot(app: &App) -> (u16, u16, u32, Vec<(u32, u32, u32)>, Option<u64>) {
+    fn header_snapshot(app: &App) -> HeaderSnapshot {
         let pe = app.header_view.pe.as_ref().expect("a parsed PE");
         (
             pe.coff_header.machine,
@@ -2534,5 +3016,38 @@ mod header_reparse_tests {
         // Raw file with no PE or ELF parsed
         assert_eq!(app.section_at_offset(0), None);
         assert_eq!(app.section_at_offset(0x100), None);
+    }
+
+    #[test]
+    fn shrink_then_stage_extension_round_trips_cleanly_on_save() {
+        let dir = std::env::temp_dir().join(format!("dezes_shrink_ext_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.bin");
+        let mut initial = vec![0x11u8; 0x100];
+        initial.extend_from_slice(&[0x22u8; 0x100]);
+        std::fs::write(&path, &initial).expect("write initial");
+
+        let mut app = App::new();
+        app.config.database = false;
+        app.config.backup = false;
+        app.load_file(path.to_str().unwrap(), 0, false).expect("load");
+        app.file_info.shrink_to(0x100);
+        app.file_info.stage_extension(&[0x33u8; 0x80]).expect("extend");
+        assert!(app.file_info.needs_full_rewrite);
+        assert_eq!(app.file_info.size, 0x180);
+
+        app.write_to_file().expect("save");
+        let saved = std::fs::read(&path).expect("read saved");
+        assert_eq!(saved.len(), 0x180);
+        assert!(saved[..0x100].iter().all(|&b| b == 0x11));
+        assert!(saved[0x100..].iter().all(|&b| b == 0x33));
+
+        // Verify failed load preserves cli_read_only
+        app.load_file(path.to_str().unwrap(), 0, true).expect("reload ro");
+        assert!(app.file_info.cli_read_only);
+        assert!(app.load_file(dir.join("missing.bin").to_str().unwrap(), 0, false).is_err());
+        assert!(app.file_info.cli_read_only, "failed load_file must not clear cli_read_only");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

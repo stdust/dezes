@@ -16,6 +16,7 @@ pub struct Theme {
     pub editing: Style,
     pub dialog: Style,
     pub comment: Style,
+    pub diff: Style,
 }
 
 impl Theme {
@@ -64,6 +65,7 @@ impl Theme {
         write_style(&mut content, "error", &self.error);
         write_style(&mut content, "editing", &self.editing);
         write_style(&mut content, "comment", &self.comment);
+        write_style(&mut content, "diff", &self.diff);
 
         fs::write(path, content)
     }
@@ -76,8 +78,11 @@ impl Theme {
 
     pub fn load_from_str(content: &str, fallback: &Theme) -> Theme {
         let mut theme = fallback.clone();
+        let mut saw_diff_fg = false;
+        let mut saw_diff_bg = false;
+        let mut saw_comment_bg = false;
 
-        for line in content.lines() {
+        for line in content.strip_prefix('\u{FEFF}').unwrap_or(content).lines() {
             let line = line.trim();
             if line.starts_with('#') || line.is_empty() {
                 continue;
@@ -100,10 +105,58 @@ impl Theme {
                 continue;
             };
 
+            if key == "diff_fg" {
+                saw_diff_fg = true;
+            } else if key == "diff_bg" {
+                saw_diff_bg = true;
+            } else if key == "comment_bg" {
+                saw_comment_bg = true;
+            }
+
             theme.apply_color(key, color);
         }
 
+        // If a theme file didn't explicitly define `diff_fg`/`diff_bg`, derive them
+        // from the loaded theme's own palette so diff mode matches any custom theme.
+        if !saw_diff_bg
+            && let Some(bg) = theme.main.bg
+        {
+            theme.diff = theme.diff.bg(bg);
+        }
+        if !saw_comment_bg
+            && theme.name != fallback.name
+            && let Some(bg) = theme.main.bg
+        {
+            theme.comment = theme.comment.bg(bg);
+        }
+        if !saw_diff_fg {
+            if theme.name == fallback.name {
+                if let Some(fg) = fallback.diff.fg {
+                    theme.diff = theme.diff.fg(fg);
+                }
+            } else if let Some(fg) = theme.error.fg {
+                // If error_fg is very close to main_fg (e.g. light text on red error_bg),
+                // prefer error_bg as the foreground accent on main_bg.
+                let use_fg = if Some(fg) == theme.main.fg {
+                    theme.error.bg.unwrap_or(fg)
+                } else {
+                    fg
+                };
+                theme.diff = theme.diff.fg(use_fg);
+            }
+        }
+
         theme.repair_unreadable_styles(fallback);
+
+        // Migrate legacy gray theme where comment was text-only (fg: #007A7A, bg: main_bg)
+        // to background highlight (fg: White, bg: #007A7A).
+        if theme.name == "gray"
+            && theme.comment.fg == Some(Color::Rgb(0x00, 0x7A, 0x7A))
+            && (theme.comment.bg == theme.main.bg || theme.comment.bg == Some(Color::Rgb(0xD6, 0xD6, 0xD2)))
+        {
+            theme.comment = fallback.comment;
+        }
+
         theme
     }
 
@@ -144,6 +197,8 @@ impl Theme {
             "editing_bg" => self.editing = self.editing.bg(color),
             "comment_fg" => self.comment = self.comment.fg(color),
             "comment_bg" => self.comment = self.comment.bg(color),
+            "diff_fg" => self.diff = self.diff.fg(color),
+            "diff_bg" => self.diff = self.diff.bg(color),
             _ => return false,
         }
         true
@@ -162,7 +217,7 @@ impl Theme {
     /// `themes/dark.theme` keeps the broken value. Repairing on load is what
     /// actually clears it, and it costs one comparison per style.
     fn repair_unreadable_styles(&mut self, fallback: &Theme) {
-        let pairs: [(&mut Style, &Style); 11] = [
+        let pairs: [(&mut Style, &Style); 12] = [
             (&mut self.main, &fallback.main),
             (&mut self.dimmed, &fallback.dimmed),
             (&mut self.offsets, &fallback.offsets),
@@ -174,6 +229,7 @@ impl Theme {
             (&mut self.editing, &fallback.editing),
             (&mut self.dialog, &fallback.dialog),
             (&mut self.comment, &fallback.comment),
+            (&mut self.diff, &fallback.diff),
         ];
 
         for (style, default) in pairs {
@@ -230,6 +286,10 @@ pub fn get_default_dark() -> Theme {
             .fg(Color::from_u32(0x4EC9B0))
             .bg(Color::from_u32(DARK_BG))
             .add_modifier(Modifier::BOLD),
+        diff: Style::new()
+            .fg(Color::Rgb(255, 85, 85))
+            .bg(Color::from_u32(DARK_BG))
+            .add_modifier(Modifier::BOLD),
     }
 }
 
@@ -271,6 +331,10 @@ pub fn get_default_light() -> Theme {
             .add_modifier(Modifier::RAPID_BLINK),
         comment: Style::new()
             .fg(Color::from_u32(0x008080))
+            .bg(Color::from_u32(0xeeeeee))
+            .add_modifier(Modifier::BOLD),
+        diff: Style::new()
+            .fg(Color::from_u32(0xe51400))
             .bg(Color::from_u32(0xeeeeee))
             .add_modifier(Modifier::BOLD),
     }
@@ -315,7 +379,11 @@ pub fn get_default_gray() -> Theme {
             .bg(Color::from_u32(0xC05A52))
             .add_modifier(Modifier::RAPID_BLINK),
         comment: Style::new()
-            .fg(Color::from_u32(0x007A7A))
+            .fg(Color::from_u32(0xFFFFFF))
+            .bg(Color::from_u32(0x007A7A))
+            .add_modifier(Modifier::BOLD),
+        diff: Style::new()
+            .fg(Color::from_u32(0xC62828))
             .bg(Color::from_u32(0xD6D6D2))
             .add_modifier(Modifier::BOLD),
     }
@@ -429,7 +497,7 @@ pub fn find_theme_path(name: &str) -> Option<std::path::PathBuf> {
 /// Must track the match arms in that function. `main_keys_are_all_recognised`
 /// in the tests below fails if an entry here stops having an effect, which is
 /// what keeps the two from drifting.
-const MAIN_KEYS: [&str; 22] = [
+const MAIN_KEYS: [&str; 24] = [
     "main_fg",
     "main_bg",
     "offsets_fg",
@@ -452,6 +520,8 @@ const MAIN_KEYS: [&str; 22] = [
     "editing_bg",
     "comment_fg",
     "comment_bg",
+    "diff_fg",
+    "diff_bg",
 ];
 
 /// The theme key a `:set` option name refers to.
@@ -462,7 +532,8 @@ pub fn resolve_color_key(name: &str) -> Option<&'static str> {
     match name {
         "bg" => Some("main_bg"),
         "fg" => Some("main_fg"),
-        "comment" => Some("comment_fg"),
+        "comment" => Some("comment_bg"),
+        "diff" => Some("diff_fg"),
         other => MAIN_KEYS.iter().copied().find(|key| *key == other),
     }
 }
@@ -560,6 +631,7 @@ mod theme_key_tests {
                 loaded.editing,
                 loaded.dialog,
                 loaded.comment,
+                loaded.diff,
             ];
             let applied = styles.iter().any(|s| {
                 s.fg.map(|c| Theme::color_to_hex(c) == sentinel).unwrap_or(false)

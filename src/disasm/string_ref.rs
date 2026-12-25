@@ -1,4 +1,4 @@
-use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter, Mnemonic, OpKind};
+use iced_x86::{Decoder, DecoderOptions, Formatter, Mnemonic, OpKind};
 use crate::app::App;
 
 #[derive(Debug, Clone)]
@@ -24,38 +24,43 @@ pub struct StringRefItem {
 }
 
 fn try_decode_ascii(text_slice: &[u8]) -> Option<(String, &'static str)> {
-    if text_slice.len() >= 3 && text_slice.iter().all(|&b| b.is_ascii_graphic() || b == b' ' || b == b'\t') {
-        if let Ok(s) = std::str::from_utf8(text_slice) {
-            let s_trimmed = s.trim();
-            if s_trimmed.len() >= 3 {
-                return Some((format!("\"{}\"", s_trimmed), "ASCII"));
-            }
+    if text_slice.len() >= 3
+        && text_slice.iter().all(|&b| b.is_ascii_graphic() || b == b' ' || b == b'\t')
+        && let Ok(s) = std::str::from_utf8(text_slice)
+    {
+        let s_trimmed = s.trim();
+        if s_trimmed.len() >= 3 {
+            return Some((format!("\"{}\"", s_trimmed), "ASCII"));
         }
     }
     None
 }
 
 fn try_decode_utf8(text_slice: &[u8]) -> Option<(String, &'static str)> {
-    if text_slice.len() >= 4 {
-        let mut valid_len = 0;
-        for i in 1..=text_slice.len() {
-            if let Ok(s) = std::str::from_utf8(&text_slice[..i])
-                && let Some(c) = s.chars().last()
-            {
-                if !c.is_control() && c != '\u{FFFD}' {
-                    valid_len = i;
-                } else {
-                    break;
-                }
+    if text_slice.len() < 4 {
+        return None;
+    }
+    let valid_str = match std::str::from_utf8(text_slice) {
+        Ok(s) => s,
+        Err(e) => {
+            let up_to = e.valid_up_to();
+            if up_to < 4 {
+                return None;
             }
+            std::str::from_utf8(&text_slice[..up_to]).ok()?
         }
-        if valid_len >= 4
-            && let Ok(s) = std::str::from_utf8(&text_slice[..valid_len])
-        {
-            let s_trimmed = s.trim();
-            if s_trimmed.chars().count() >= 2 && s_trimmed.chars().any(|c| c as u32 > 0x7F) {
-                return Some((format!("\"{}\"", s_trimmed), "UTF-8"));
-            }
+    };
+    let mut valid_len = valid_str.len();
+    for (idx, c) in valid_str.char_indices() {
+        if c.is_control() || c == '\u{FFFD}' {
+            valid_len = idx;
+            break;
+        }
+    }
+    if valid_len >= 4 {
+        let s_trimmed = valid_str[..valid_len].trim();
+        if s_trimmed.chars().count() >= 2 && s_trimmed.chars().any(|c| c as u32 > 0x7F) {
+            return Some((format!("\"{}\"", s_trimmed), "UTF-8"));
         }
     }
     None
@@ -64,9 +69,11 @@ fn try_decode_utf8(text_slice: &[u8]) -> Option<(String, &'static str)> {
 fn try_decode_utf16le(bytes: &[u8]) -> Option<(String, &'static str)> {
     if bytes.len() >= 4 {
         let mut u16_chars = Vec::new();
+        let mut had_nul = false;
         for chunk in bytes.chunks_exact(2) {
             let val = u16::from_le_bytes([chunk[0], chunk[1]]);
             if val == 0 {
+                had_nul = true;
                 break;
             }
             if let Some(ch) = char::from_u32(val as u32) {
@@ -96,7 +103,13 @@ fn try_decode_utf16le(bytes: &[u8]) -> Option<(String, &'static str)> {
         }
 
         let has_cjk = u16_chars.iter().any(|&c| c as u32 > 0x7F);
-        let min_len = if has_cjk { 2 } else { 3 };
+        // If it's a short 2-character CJK string, it must be terminated by a NUL (0x0000)
+        // to avoid hijacking CP949/CP936 byte sequences whose trail/lead bytes fall into CJK range.
+        let min_len = if has_cjk {
+            if had_nul { 2 } else { 4 }
+        } else {
+            3
+        };
 
         if u16_chars.len() >= min_len {
             let s: String = u16_chars.into_iter().collect();
@@ -144,8 +157,10 @@ pub fn try_read_string_at_offset_enc(
         return None;
     }
 
-    let bytes = &buffer[offset..(offset + 256).min(buffer.len())];
-    if bytes.is_empty() || bytes[0] == 0 {
+    let bytes = &buffer[offset..offset.saturating_add(256).min(buffer.len())];
+    // UTF-16LE terminators are two zero bytes (0x00 0x00). Rejecting on `bytes[0] == 0`
+    // alone dropped Korean '가' (U+AC00 = 00 AC), CJK '一' (U+4E00 = 00 4E), etc.
+    if bytes.is_empty() || (bytes[0] == 0 && bytes.get(1).copied().unwrap_or(0) == 0) {
         return None;
     }
 
@@ -186,10 +201,10 @@ pub fn try_read_string_at_offset_enc(
         }
         crate::disasm::DisasmCommentEncoding::Auto => {
             // 1. Try ASCII
-            if is_pure_ascii {
-                if let Some(res) = try_decode_ascii(text_slice) {
-                    return Some(res);
-                }
+            if is_pure_ascii
+                && let Some(res) = try_decode_ascii(text_slice)
+            {
+                return Some(res);
             }
 
             // 2. Try UTF-8
@@ -256,11 +271,7 @@ fn scan_string_references_in(app: &App, buffer: &[u8]) -> Vec<StringRefItem> {
     // parsed when the file was opened.
     let code_sections = crate::disasm::sections::code_sections(app, filesize);
 
-    let mut formatter = IntelFormatter::new();
-    formatter.options_mut().set_first_operand_char_index(0);
-    formatter.options_mut().set_hex_prefix("0x");
-    formatter.options_mut().set_hex_suffix("");
-    formatter.options_mut().set_leading_zeroes(false);
+    let mut formatter = crate::disasm::make_formatter(false);
 
     let mut raw_text = String::new();
 
@@ -296,15 +307,16 @@ fn scan_string_references_in(app: &App, buffer: &[u8]) -> Vec<StringRefItem> {
                                     break;
                                 }
                             }
-                            OpKind::Memory => {
-                                if instr.memory_base() == iced_x86::Register::None && instr.memory_index() == iced_x86::Register::None {
-                                    let disp = instr.memory_displacement64();
-                                    if disp != 0 {
-                                        let rebased = app.rebase_va(disp);
-                                        if rebased >= 0x1000 && app.va_to_offset(rebased).is_some() {
-                                            target_va = Some(rebased);
-                                            break;
-                                        }
+                            OpKind::Memory
+                                if instr.memory_base() == iced_x86::Register::None
+                                    && instr.memory_index() == iced_x86::Register::None =>
+                            {
+                                let disp = instr.memory_displacement64();
+                                if disp != 0 {
+                                    let rebased = app.rebase_va(disp);
+                                    if rebased >= 0x1000 && app.va_to_offset(rebased).is_some() {
+                                        target_va = Some(rebased);
+                                        break;
                                     }
                                 }
                             }
@@ -341,15 +353,16 @@ fn scan_string_references_in(app: &App, buffer: &[u8]) -> Vec<StringRefItem> {
                                     break;
                                 }
                             }
-                            OpKind::Memory => {
-                                if instr.memory_base() == iced_x86::Register::None && instr.memory_index() == iced_x86::Register::None {
-                                    let disp = instr.memory_displacement64();
-                                    if disp != 0 {
-                                        let rebased = app.rebase_va(disp);
-                                        if rebased >= 0x1000 && app.va_to_offset(rebased).is_some() {
-                                            target_va = Some(rebased);
-                                            break;
-                                        }
+                            OpKind::Memory
+                                if instr.memory_base() == iced_x86::Register::None
+                                    && instr.memory_index() == iced_x86::Register::None =>
+                            {
+                                let disp = instr.memory_displacement64();
+                                if disp != 0 {
+                                    let rebased = app.rebase_va(disp);
+                                    if rebased >= 0x1000 && app.va_to_offset(rebased).is_some() {
+                                        target_va = Some(rebased);
+                                        break;
                                     }
                                 }
                             }
@@ -416,7 +429,7 @@ mod string_location_tests {
         app.config.database = false;
         let Ok(exe) = std::env::current_exe() else { return };
         let Some(path) = exe.to_str() else { return };
-        if app.load_file(&path, 0, false).is_err() {
+        if app.load_file(path, 0, false).is_err() {
             return;
         }
         if app.header_view.pe.is_none() {
@@ -507,6 +520,17 @@ mod string_location_tests {
     }
 
     #[test]
+    fn cp949_string_is_not_hijacked_by_utf16le_in_auto_mode() {
+        // "안녕하세요\0" in CP949: BE C8 B3 E7 C7 CF BC BC BF E4 00
+        let bytes = vec![0xBE, 0xC8, 0xB3, 0xE7, 0xC7, 0xCF, 0xBC, 0xBC, 0xBF, 0xE4, 0x00];
+        let read = try_read_string_at_offset_enc(&bytes, 0, crate::disasm::DisasmCommentEncoding::Auto);
+        assert!(read.is_some());
+        let (s, enc) = read.unwrap();
+        assert_eq!(enc, "CP949");
+        assert_eq!(s, "\"안녕하세요\"");
+    }
+
+    #[test]
     fn inspect_string_references_finds_all_references() {
         let path = match std::env::var("DEZES_TEST_PECMD_PATH") {
             Ok(p) if std::path::Path::new(&p).exists() => p,
@@ -521,5 +545,20 @@ mod string_location_tests {
         assert!(items.len() > 1000, "Expected thousands of string references, got {}", items.len());
         let found = items.iter().any(|it| it.string_offset == 0x1206A8 && it.string_text.contains("分辨率"));
         assert!(found, "Expected to find reference to string at 0x1206A8");
+    }
+
+    #[test]
+    fn utf16le_starting_with_low_zero_byte_is_recognized() {
+        // "가나다\0" in UTF-16LE: 00 AC 98 B0 E4 B2 00 00
+        let bytes = vec![0x00, 0xAC, 0x98, 0xB0, 0xE4, 0xB2, 0x00, 0x00];
+        let read = try_read_string_at_offset_enc(
+            &bytes,
+            0,
+            crate::disasm::DisasmCommentEncoding::Utf16Le,
+        );
+        assert!(read.is_some(), "UTF-16LE string starting with U+AC00 ('가') must be detected");
+        let (s, enc) = read.unwrap();
+        assert_eq!(enc, "UTF-16LE");
+        assert!(s.contains("가나다"), "got {s}");
     }
 }

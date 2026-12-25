@@ -217,7 +217,9 @@ impl HexReplacer {
                     if start < next_allowed {
                         continue;
                     }
-                    let end = start + len;
+                    let Some(end) = start.checked_add(len) else {
+                        continue;
+                    };
                     if end > haystack.len() {
                         continue;
                     }
@@ -236,13 +238,14 @@ impl HexReplacer {
             // non-overlapping windows directly.
             None => {
                 let mut out = Vec::new();
-                let mut pos = 0;
-                while pos + len <= haystack.len() {
+                let mut pos: usize = 0;
+                while pos.checked_add(len).is_some_and(|e| e <= haystack.len()) {
                     out.push(pos);
                     if out.len() >= limit {
                         break;
                     }
-                    pos += len;
+                    let Some(next) = pos.checked_add(len) else { break };
+                    pos = next;
                 }
                 out
             }
@@ -274,7 +277,9 @@ impl HexReplacer {
                     if start < from {
                         continue;
                     }
-                    let end = start + len;
+                    let Some(end) = start.checked_add(len) else {
+                        continue;
+                    };
                     if end > haystack.len() {
                         continue;
                     }
@@ -285,7 +290,7 @@ impl HexReplacer {
                 None
             }
             None => {
-                if from + len <= haystack.len() {
+                if from.checked_add(len).is_some_and(|e| e <= haystack.len()) {
                     Some(from)
                 } else {
                     None
@@ -313,13 +318,16 @@ impl HexReplacer {
     /// which matters if the buffer changed between "find" and "confirm".
     pub fn replace_at(&self, haystack: &mut [u8], start: usize) -> bool {
         let len = self.search.len();
-        if start + len > haystack.len() {
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        if end > haystack.len() {
             return false;
         }
-        if !matches_at(&self.search, &haystack[start..start + len]) {
+        if !matches_at(&self.search, &haystack[start..end]) {
             return false;
         }
-        apply_replace(&self.replace, &mut haystack[start..start + len]);
+        apply_replace(&self.replace, &mut haystack[start..end]);
         true
     }
 }
@@ -485,12 +493,20 @@ mod tests {
         let r = HexReplacer::new(search, replace, &data).unwrap();
         assert_eq!(r.find_all(&data), vec![0]);
         r.replace_all(&mut data);
-        for i in 0..64usize {
+        for (i, &b) in data.iter().enumerate() {
             if i == 30 {
-                assert_eq!(data[i], 30u8);
+                assert_eq!(b, 30u8);
             } else {
-                assert_eq!(data[i], (i as u8).wrapping_add(1));
+                assert_eq!(b, (i as u8).wrapping_add(1));
             }
         }
+    }
+
+    #[test]
+    fn replace_at_handles_usize_max_without_overflow() {
+        let mut data = [0xAAu8; 4];
+        let r = HexReplacer::new(pat("AA AA"), pat("BB BB"), &data).unwrap();
+        assert!(!r.replace_at(&mut data, usize::MAX));
+        assert!(!r.replace_at(&mut data, usize::MAX - 1));
     }
 }

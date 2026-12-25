@@ -396,7 +396,7 @@ pub fn dialog_names_events(app: &mut App, event: &Event) -> Result<bool> {
             KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::ALT) && !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 app.hex_view
                     .comment_name_list
-                    .sort_by_key(|x| x.comment.clone());
+                    .sort_by(|a, b| a.comment.cmp(&b.comment));
             }
             _ => {}
         }

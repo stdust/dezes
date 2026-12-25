@@ -4,7 +4,7 @@ use std::io::Result;
 
 use crate::app::App;
 use crate::editor::UIState;
-use iced_x86::{Decoder, DecoderOptions, Formatter};
+use iced_x86::{Decoder, DecoderOptions, EncodingKind, Formatter, Instruction, OpCodeTableKind};
 use std::fmt::Write as _;
 
 /// Longest possible x86 instruction; used to size decode windows.
@@ -13,8 +13,16 @@ use std::fmt::Write as _;
 /// disagree about how far a decode window has to reach.
 use crate::disasm::nav::MAX_INSTR_BYTES;
 
-/// Instructions a PageUp/PageDown moves by.
-const DISASM_PAGE_ROWS: usize = 15;
+/// Default page scroll step when terminal height is not yet known (e.g. unit tests).
+const DEFAULT_DISASM_PAGE_ROWS: usize = 15;
+
+fn disasm_page_rows(app: &App) -> usize {
+    if app.screen.height > 3 {
+        (app.screen.height - 3) as usize
+    } else {
+        DEFAULT_DISASM_PAGE_ROWS
+    }
+}
 
 /// Reverts the pending edits in the current selection, or the last single edit.
 ///
@@ -41,6 +49,12 @@ fn perform_undo(app: &mut App, offset: usize) {
         if let Some(val) = app.hex_view.changed_bytes.remove(&ofs) {
             app.hex_view.redo_history.push((ofs, val));
             app.view_generation = app.view_generation.wrapping_add(1);
+            if app.hex_view.changed_bytes.is_empty() {
+                let phys = app.file_info.physical_len();
+                if app.file_info.size < phys {
+                    app.file_info.size = phys;
+                }
+            }
         }
 
         crate::app::App::log(app, format!("Undid change at offset 0x{:X}", ofs));
@@ -110,6 +124,219 @@ fn nop_current_instruction(app: &mut App, offset: usize, bitness: u32, filesize:
     );
 }
 
+/// Formats bytes the way the disassembly hex column does: spaced, uppercase hex.
+fn format_selected_disasm_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(3));
+    for (i, byte) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{:02X}", byte);
+    }
+    out
+}
+
+/// Effective bytes of the instructions covered by the current disassembly
+/// selection, or of the instruction under the cursor when nothing is selected.
+///
+/// This follows the same range walk as the existing line-copy shortcut: start
+/// at the lower end of the selection, apply pending edits, cap the selection
+/// span, and include the whole instruction containing the upper end.
+fn selected_disasm_bytes(app: &App, offset: usize, filesize: usize, bitness: u32) -> Vec<u8> {
+    let (raw_start, raw_end) = if let Some(anchor) = app.disasm_selection_anchor {
+        (anchor.min(offset), anchor.max(offset))
+    } else {
+        (offset, offset)
+    };
+    let start_ofs = raw_start;
+    let end_ofs = raw_end.min(
+        raw_start.saturating_add(crate::hex::selection::MAX_SELECTION_COPY_BYTES.saturating_sub(1)),
+    );
+
+    let slice_end = (end_ofs + MAX_INSTR_BYTES * 8).min(filesize);
+    let page_start = start_ofs.min(slice_end);
+    let ip = app.get_va(page_start);
+    let buffer = app.file_info.get_buffer_ref();
+    let raw_slice = &buffer[page_start..slice_end];
+    let modified_vec: Vec<u8>;
+    let code_bytes = if (page_start..slice_end)
+        .any(|ofs| app.hex_view.changed_bytes.contains_key(&ofs))
+    {
+        let mut bytes = raw_slice.to_vec();
+        for (idx, b_val) in bytes.iter_mut().enumerate() {
+            if let Some(&b) = app.hex_view.changed_bytes.get(&(page_start + idx)) {
+                *b_val = b;
+            }
+        }
+        modified_vec = bytes;
+        &modified_vec[..]
+    } else {
+        raw_slice
+    };
+
+    let decoder = Decoder::with_ip(bitness, code_bytes, ip, DecoderOptions::NONE);
+    let mut out = Vec::new();
+    let mut cur_ofs = page_start;
+    for instr in decoder {
+        if cur_ofs > end_ofs && !out.is_empty() {
+            break;
+        }
+        let len = instr.len();
+        let start_idx = cur_ofs.saturating_sub(page_start);
+        let end_idx = start_idx.saturating_add(len).min(code_bytes.len());
+        if start_idx < end_idx {
+            out.extend_from_slice(&code_bytes[start_idx..end_idx]);
+        }
+        cur_ofs = cur_ofs.saturating_add(len);
+        if cur_ofs >= filesize {
+            break;
+        }
+    }
+    out
+}
+
+/// Number of leading bytes occupied by prefixes and opcode(s).
+fn instruction_prefix_end(bitness: u32, raw: &[u8]) -> usize {
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let b = raw[pos];
+        let is_legacy_prefix = matches!(
+            b,
+            0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 | 0x66 | 0x67
+        );
+        let is_rex_prefix = bitness == 64 && (0x40..=0x4F).contains(&b);
+        if !is_legacy_prefix && !is_rex_prefix {
+            break;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+/// The byte positions kept literal in a wildcard pattern for one instruction:
+/// `prefix_end` leading prefix/opcode bytes, plus (for 3DNow!) the trailing
+/// opcode-selector byte.
+struct FixedInstructionBytes {
+    prefix_end: usize,
+    keep_last: bool,
+}
+
+fn instruction_fixed_bytes(
+    bitness: u32,
+    instr: &Instruction,
+    raw: &[u8],
+) -> Option<FixedInstructionBytes> {
+    let info = instr.op_code();
+    if !info.is_instruction() || raw.is_empty() {
+        return None;
+    }
+
+    let op_len = info.op_code_len() as usize;
+    if op_len == 0 || op_len > 2 {
+        return None;
+    }
+    let op_val = info.op_code() as u16;
+    let mut op_bytes = [0u8; 2];
+    if op_len == 2 {
+        op_bytes[0] = (op_val >> 8) as u8;
+        op_bytes[1] = op_val as u8;
+    } else {
+        op_bytes[0] = op_val as u8;
+    }
+    let op_bytes = &op_bytes[..op_len];
+
+    let encoding = instr.encoding();
+    if matches!(encoding, EncodingKind::D3NOW) {
+        let pos = instruction_prefix_end(bitness, raw);
+        if pos + 2 <= raw.len() && raw[pos] == 0x0F && raw[pos + 1] == 0x0F {
+            return Some(FixedInstructionBytes {
+                prefix_end: pos + 2,
+                keep_last: raw.len() > pos + 2,
+            });
+        }
+        return None;
+    }
+
+    let (prefix_len, table_bytes): (usize, &[u8]) = match encoding {
+        EncodingKind::Legacy => {
+            let pos = instruction_prefix_end(bitness, raw);
+            let table = match info.table() {
+                OpCodeTableKind::Normal => &[][..],
+                OpCodeTableKind::T0F => &[0x0F][..],
+                OpCodeTableKind::T0F38 => &[0x0F, 0x38][..],
+                OpCodeTableKind::T0F3A => &[0x0F, 0x3A][..],
+                _ => return None,
+            };
+            (pos, table)
+        }
+        EncodingKind::VEX => match raw.first().copied() {
+            Some(0xC5) => (2, &[][..]),
+            Some(0xC4) => (3, &[][..]),
+            _ => return None,
+        },
+        EncodingKind::EVEX | EncodingKind::MVEX if raw.first().copied() == Some(0x62) => {
+            (4, &[][..])
+        }
+        EncodingKind::XOP if raw.first().copied() == Some(0x8F) => (3, &[][..]),
+        _ => return None,
+    };
+
+    let opcode_start = prefix_len.checked_add(table_bytes.len())?;
+    let end = opcode_start.checked_add(op_len)?;
+    if end > raw.len()
+        || &raw[prefix_len..opcode_start] != table_bytes
+        || &raw[opcode_start..end] != op_bytes
+    {
+        return None;
+    }
+    Some(FixedInstructionBytes {
+        prefix_end: end,
+        keep_last: false,
+    })
+}
+
+/// Compact wildcard pattern for decoded instruction bytes: prefixes and
+/// opcode bytes stay literal, operand bytes become `??`. Bytes that do not
+/// decode as an instruction stay literal too.
+fn format_disasm_pattern(bitness: u32, bytes: &[u8]) -> String {
+    let mut pattern = String::with_capacity(bytes.len().saturating_mul(2));
+    let decoder = Decoder::with_ip(bitness, bytes, 0, DecoderOptions::NONE);
+    let mut pos = 0usize;
+    for instr in decoder {
+        let len = instr.len();
+        let Some(end) = pos.checked_add(len).filter(|&end| end <= bytes.len()) else {
+            break;
+        };
+        let raw = &bytes[pos..end];
+        let fixed = if instr.is_invalid() {
+            None
+        } else {
+            instruction_fixed_bytes(bitness, &instr, raw)
+        };
+        match fixed {
+            Some(fixed) => {
+                for (i, &byte) in raw.iter().enumerate() {
+                    if i < fixed.prefix_end || (fixed.keep_last && i + 1 == raw.len()) {
+                        let _ = write!(pattern, "{:02X}", byte);
+                    } else {
+                        pattern.push_str("??");
+                    }
+                }
+            }
+            None => {
+                for &byte in raw {
+                    let _ = write!(pattern, "{:02X}", byte);
+                }
+            }
+        }
+        pos = end;
+    }
+    for &byte in bytes.get(pos..).unwrap_or_default() {
+        let _ = write!(pattern, "{:02X}", byte);
+    }
+    pattern
+}
+
 pub fn disasm_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
     let bitness = app.bitness();
     let offset = app.hex_view.offset;
@@ -130,7 +357,7 @@ pub fn disasm_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
                 app.goto(0);
             }
             KeyCode::End | KeyCode::Down | KeyCode::PageDown if filesize > 0 => {
-                app.reader.page_start = crate::disasm::nav::page_start_ending_at(app, last, DISASM_PAGE_ROWS);
+                app.reader.page_start = crate::disasm::nav::page_start_ending_at(app, last, disasm_page_rows(app));
                 app.goto(last);
             }
             KeyCode::Esc => {
@@ -151,6 +378,30 @@ pub fn disasm_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             }
             _ => {}
         }
+    }
+
+    // Copy disassembly shortcuts (checked before plain Ctrl+C / y line copy):
+    //   Shift+C       selected instruction bytes as spaced uppercase hex
+    //   Shift+P       selected instruction bytes as a compact wildcard pattern
+    let char_c = key.code == KeyCode::Char('c') || key.code == KeyCode::Char('C');
+    let is_pattern_copy = (key.code == KeyCode::Char('p') || key.code == KeyCode::Char('P'))
+        && key.modifiers.contains(KeyModifiers::SHIFT)
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT);
+    let is_hex_copy = char_c
+        && key.modifiers.contains(KeyModifiers::SHIFT)
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT);
+    if is_hex_copy || is_pattern_copy {
+        let bytes = selected_disasm_bytes(app, offset, filesize, bitness);
+        if is_hex_copy {
+            let text = format_selected_disasm_hex(&bytes);
+            app.copy_to_clipboard(text, "disasm hex bytes".to_string());
+        } else {
+            let pattern = format_disasm_pattern(bitness, &bytes);
+            app.copy_to_clipboard(pattern, "disasm byte pattern".to_string());
+        }
+        return Ok(false);
     }
 
     // Copy (y / Ctrl+C): Copy selected disasm lines, or the current line, to the clipboard.
@@ -188,11 +439,7 @@ pub fn disasm_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
         };
 
         let decoder = Decoder::with_ip(bitness, code_bytes, ip, DecoderOptions::NONE);
-        let mut formatter = iced_x86::IntelFormatter::new();
-        formatter.options_mut().set_first_operand_char_index(0);
-        formatter.options_mut().set_hex_prefix("0x");
-        formatter.options_mut().set_hex_suffix("");
-        formatter.options_mut().set_leading_zeroes(false);
+        let mut formatter = crate::disasm::make_formatter(false);
 
         let mut lines = Vec::new();
         let mut cur_ofs = page_start;
@@ -271,7 +518,7 @@ pub fn disasm_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             }
         }
         KeyCode::PageDown => {
-            let current = crate::disasm::nav::advance(app, offset, DISASM_PAGE_ROWS);
+            let current = crate::disasm::nav::advance(app, offset, disasm_page_rows(app));
             app.reader.page_start = current;
             app.goto(current);
         }
@@ -381,7 +628,7 @@ pub fn disasm_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             // A real page of instructions. The old estimate of three bytes per
             // instruction landed mid-instruction almost every time, so a
             // PageDown/PageUp round trip did not come back to the same lines.
-            let target = crate::disasm::nav::retreat(app, offset, DISASM_PAGE_ROWS);
+            let target = crate::disasm::nav::retreat(app, offset, disasm_page_rows(app));
             app.reader.page_start = target;
             app.goto(target);
         }
@@ -394,7 +641,7 @@ pub fn disasm_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             // page_start to the last byte showed a single row.
             let last_ofs = filesize.saturating_sub(1);
             app.reader.page_start =
-                crate::disasm::nav::page_start_ending_at(app, last_ofs, DISASM_PAGE_ROWS);
+                crate::disasm::nav::page_start_ending_at(app, last_ofs, disasm_page_rows(app));
             app.goto(last_ofs);
         }
         // Assemble at the cursor (Space, as in x64dbg). Was 'a'/'A'.
@@ -719,11 +966,7 @@ mod disasm_key_tests {
         ];
         let ip = 0x14005EA9Cu64;
         let decoder = iced_x86::Decoder::with_ip(64, code_bytes, ip, iced_x86::DecoderOptions::NONE);
-        let mut formatter = iced_x86::IntelFormatter::new();
-        formatter.options_mut().set_first_operand_char_index(0);
-        formatter.options_mut().set_hex_prefix("0x");
-        formatter.options_mut().set_hex_suffix("");
-        formatter.options_mut().set_leading_zeroes(false);
+        let mut formatter = crate::disasm::make_formatter(false);
 
         let mut rendered = Vec::new();
         for instr in decoder {
@@ -797,6 +1040,155 @@ mod disasm_key_tests {
             assert_eq!(app.hex_view.changed_bytes.get(&i), Some(&0x00));
         }
     }
+
+    fn selected_bytes(app: &mut App) -> Vec<u8> {
+        let filesize = app.file_info.size.min(app.file_info.buffer_len());
+        let offset = app.hex_view.offset;
+        let bitness = app.bitness();
+        selected_disasm_bytes(app, offset, filesize, bitness)
+    }
+
+    #[test]
+    fn selected_disasm_bytes_mirror_line_copy_range() {
+        let mut app = app_with_code();
+        app.reader.page_start = 0;
+
+        // No selection: just the instruction at the cursor.
+        app.hex_view.offset = 3;
+        assert_eq!(selected_bytes(&mut app), &CODE[3..8]);
+
+        // Selection from 0x1 through 0x3 includes the whole mov at 0x3..0x8.
+        app.hex_view.offset = 3;
+        app.disasm_selection_anchor = Some(1);
+        assert_eq!(selected_bytes(&mut app), &CODE[1..8]);
+
+        // Anchor may be after the cursor (selection extended upward).
+        app.hex_view.offset = 1;
+        app.disasm_selection_anchor = Some(3);
+        assert_eq!(selected_bytes(&mut app), &CODE[1..8]);
+    }
+
+    #[test]
+    fn selected_disasm_bytes_apply_pending_edits() {
+        let mut app = app_with_code();
+        app.hex_view.offset = 0;
+        app.disasm_selection_anchor = None;
+        app.hex_view.changed_bytes.insert(0, 0x33);
+        app.hex_view.changed_bytes.insert(1, 0xC0);
+
+        assert_eq!(selected_bytes(&mut app), &[0x33, 0xC0]);
+        assert_eq!(
+            format_disasm_pattern(app.bitness(), &selected_bytes(&mut app)),
+            "33??"
+        );
+    }
+
+    #[test]
+    fn hex_and_pattern_formats_for_selected_bytes() {
+        assert_eq!(
+            format_selected_disasm_hex(CODE),
+            "90 90 50 B8 78 56 34 12 C3 CC"
+        );
+        assert_eq!(
+            format_disasm_pattern(32, CODE),
+            "909050B8????????C3CC"
+        );
+    }
+
+    #[test]
+    fn pattern_masks_operand_bytes_and_keeps_prefixes_opcodes() {
+        // ModRM byte after the opcode.
+        assert_eq!(format_disasm_pattern(32, &[0x33, 0xC0]), "33??");
+        // REX prefix + opcode; ModRM/SIB/displacement are operands.
+        assert_eq!(
+            format_disasm_pattern(64, &[0x48, 0x89, 0x5C, 0x24, 0x08]),
+            "4889??????"
+        );
+        // Relative call displacement.
+        assert_eq!(
+            format_disasm_pattern(64, &[0xE8, 0x01, 0x02, 0x03, 0x04]),
+            "E8????????"
+        );
+        // Mandatory 66 prefix + 0F 6F opcode, ModRM wildcarded.
+        assert_eq!(
+            format_disasm_pattern(64, &[0x66, 0x0F, 0x6F, 0xC1]),
+            "660F6F??"
+        );
+        // Three-byte 0F 38 opcode map.
+        assert_eq!(
+            format_disasm_pattern(64, &[0x66, 0x0F, 0x38, 0x00, 0xC1]),
+            "660F3800??"
+        );
+        // VEX 2-byte prefix.
+        assert_eq!(
+            format_disasm_pattern(64, &[0xC5, 0xF8, 0x57, 0xC0]),
+            "C5F857??"
+        );
+        // VEX 3-byte prefix + SIB operand.
+        assert_eq!(
+            format_disasm_pattern(64, &[0xC4, 0xE2, 0x7D, 0x18, 0x04, 0x24]),
+            "C4E27D18????"
+        );
+        // EVEX 4-byte prefix.
+        assert_eq!(
+            format_disasm_pattern(64, &[0x62, 0xF1, 0x7C, 0x48, 0x58, 0xC1]),
+            "62F17C4858??"
+        );
+    }
+
+    #[test]
+    fn pattern_is_accepted_by_find_pattern_parser() {
+        let bytes = [0x33, 0xC0, 0x43, 0x8B, 0x44, 0x24, 0x08];
+        let pattern = format_disasm_pattern(32, &bytes);
+        assert_eq!(pattern, "33??438B??????");
+        let parsed = crate::hex::search::hex_string_to_pattern(&pattern, true)
+            .expect("copied pattern must parse in Find Pattern");
+        assert_eq!(parsed.len(), bytes.len());
+    }
+
+    #[test]
+    fn copy_shortcuts_dispatch_without_breaking_line_copy() {
+        let mut app = app_with_code();
+        app.reader.page_start = 0;
+        app.hex_view.offset = 3;
+        app.disasm_selection_anchor = Some(1);
+
+        // Shift+C: hex bytes copy. copy_to_clipboard always reports either
+        // success or an error, regardless of whether a clipboard is available.
+        press_with(&mut app, KeyCode::Char('C'), KeyModifiers::SHIFT);
+        assert!(
+            app.status_info.is_some() || app.status_error.is_some(),
+            "Shift+C should run the hex copy action"
+        );
+        assert_eq!(app.hex_view.offset, 3);
+        assert_eq!(app.disasm_selection_anchor, Some(1));
+
+        app.status_info = None;
+        app.status_error = None;
+        press_with(&mut app, KeyCode::Char('P'), KeyModifiers::SHIFT);
+        assert!(
+            app.status_info.is_some() || app.status_error.is_some(),
+            "Shift+P should run the pattern copy action"
+        );
+        assert_eq!(app.hex_view.offset, 3);
+        assert_eq!(app.disasm_selection_anchor, Some(1));
+
+        // Plain 'p' (no Shift) must not trigger the pattern copy.
+        app.status_info = None;
+        app.status_error = None;
+        press_with(&mut app, KeyCode::Char('p'), KeyModifiers::NONE);
+        assert!(app.status_info.is_none());
+        assert!(app.status_error.is_none());
+
+        // Plain Ctrl+C must still take the old line-copy path (which does not
+        // touch status_info / status_error).
+        let mut line_app = app_with_code();
+        line_app.reader.page_start = 0;
+        line_app.hex_view.offset = 0;
+        press_with(&mut line_app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(line_app.status_info.is_none());
+        assert!(line_app.status_error.is_none());
+    }
 }
 
 pub fn open_assemble_dialog(app: &mut App) {
@@ -811,11 +1203,7 @@ pub fn open_assemble_dialog(app: &mut App) {
     app.read_effective_slice(offset, &mut code_bytes[..read_len]);
     let slice = &code_bytes[..read_len];
     let decoder = Decoder::with_ip(bitness, slice, ip, DecoderOptions::NONE);
-    let mut formatter = iced_x86::IntelFormatter::new();
-    formatter.options_mut().set_first_operand_char_index(0);
-    formatter.options_mut().set_hex_prefix("0x");
-    formatter.options_mut().set_hex_suffix("");
-    formatter.options_mut().set_leading_zeroes(false);
+    let mut formatter = crate::disasm::make_formatter(false);
 
     let mut initial_text = String::new();
     let clean_initial = if let Some(instr) = decoder.into_iter().next() {

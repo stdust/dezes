@@ -216,6 +216,12 @@ pub fn hex_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
                     app.view_generation = app.view_generation.wrapping_add(1);
                     crate::app::App::log(app, format!("Undid change at offset 0x{:X}", ofs));
                     undid = true;
+                    if app.hex_view.changed_bytes.is_empty() {
+                        let phys = app.file_info.physical_len();
+                        if app.file_info.size < phys {
+                            app.file_info.size = phys;
+                        }
+                    }
                     app.update_file_headers();
                     break;
                 }
@@ -324,15 +330,17 @@ pub fn hex_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             return;
         };
 
-        // The column with focus decides how text is encoded, matching what copying
-        // out of that column produced.
-        let encoding = match app.hex_view.editing_target {
-            crate::editor::EditingTarget::Enc2 => app.hex_view.get_enc2_table(),
-            // The byte column has no encoding of its own; enc1 is what its ASCII pane
-            // shows, and it is also the sensible default for a plain text paste.
-            _ => app.text_view.table,
+        // If pasting into a text column (Enc1 or Enc2), encode the text directly with that
+        // column's encoding table. In the Hex column, allow either hex tokens or text fallback.
+        let bytes = match app.hex_view.editing_target {
+            crate::editor::EditingTarget::Enc1 => {
+                crate::util::encode_text(&text, app.text_view.table)
+            }
+            crate::editor::EditingTarget::Enc2 => {
+                crate::util::encode_text(&text, app.hex_view.get_enc2_table())
+            }
+            _ => parse_hex_or_text_bytes(&text, app.text_view.table),
         };
-        let bytes = parse_hex_or_text_bytes(&text, encoding);
         if bytes.is_empty() {
             crate::beep!();
             return;
@@ -439,8 +447,20 @@ pub fn hex_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             // With a selection, flip the case of every byte in it; otherwise
             // just the byte under the cursor (and advance, as before).
             if app.hex_view.selection.start != app.hex_view.selection.end {
+                let start = app.hex_view.selection.start.min(app.hex_view.selection.end);
+                let end = app.hex_view.selection.start.max(app.hex_view.selection.end);
+                let span = end.saturating_sub(start).saturating_add(1);
+                if span > super::selection::MAX_SELECTION_FILL_BYTES {
+                    let msg = format!(
+                        "Selection too large to toggle case ({} bytes > {} limit)",
+                        span,
+                        super::selection::MAX_SELECTION_FILL_BYTES
+                    );
+                    app.error(msg);
+                    return Ok(false);
+                }
                 let mut count = 0;
-                for ofs in app.hex_view.selection {
+                for ofs in start..=end {
                     if let Some(b) = app.read_u8(ofs) {
                         let flipped = if b.is_ascii_lowercase() {
                             b.to_ascii_uppercase()

@@ -122,9 +122,9 @@ fn format_selection_text(app: &mut App, encoding: &'static encoding_rs::Encoding
 
 fn is_printable(c: char) -> bool {
     if c.is_ascii() {
-        c.is_ascii_graphic()
+        c.is_ascii_graphic() || c == ' '
     } else {
-        !c.is_control() && !c.is_whitespace() && c != '\u{FFFD}'
+        !c.is_control() && (!c.is_whitespace() || c == ' ') && c != '\u{FFFD}'
     }
 }
 
@@ -324,7 +324,18 @@ pub fn select_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             app.hex_view.selection.clear();
         }
         KeyCode::Char('~') => {
-            for offset in app.hex_view.selection {
+            let start = app.hex_view.selection.start.min(app.hex_view.selection.end);
+            let end = app.hex_view.selection.start.max(app.hex_view.selection.end);
+            let count = end.saturating_sub(start).saturating_add(1);
+            if count > MAX_SELECTION_FILL_BYTES {
+                let msg = format!(
+                    "Selection too large to toggle case ({} bytes > {} limit)",
+                    count, MAX_SELECTION_FILL_BYTES
+                );
+                app.error(msg);
+                return Ok(false);
+            }
+            for offset in start..=end {
                 if let Some(b) = app.read_u8(offset) {
                     if b.is_ascii_lowercase() {
                         let up = b.to_ascii_uppercase();
@@ -374,6 +385,13 @@ pub fn select_events(app: &mut App, key: KeyEvent) -> Result<bool> {
         KeyCode::Char('e') | KeyCode::Char('E') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             crate::hex::edit_dialog::open_edit_dialog(app);
         }
+        KeyCode::Char('s') | KeyCode::Char('S')
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            crate::global::save::open_save_dialog(app);
+            return Ok(false);
+        }
         KeyCode::Char('e') | KeyCode::Char('E') if key.modifiers.contains(KeyModifiers::ALT) => {
             if key.modifiers.contains(KeyModifiers::SHIFT) || key.code == KeyCode::Char('E') {
                 crate::text::dialog_encoding::open_encoding2_dialog(app);
@@ -396,9 +414,11 @@ mod selection_bounds_tests {
         let size = 0x100usize;
         let last = size - 1;
 
-        let mut sel = Selection::default();
-        sel.start = last;
-        sel.end = last;
+        let mut sel = Selection {
+            start: last,
+            end: last,
+            ..Selection::default()
+        };
 
         for _ in 0..4 {
             sel.select_right_or_down(last, 0x40);
@@ -703,5 +723,16 @@ mod column_aware_yank_tests {
             EditingTarget::Hex,
             "a later 'v' in Normal mode must mean a hex selection"
         );
+    }
+
+    #[test]
+    fn encoding_column_copy_preserves_ascii_spaces() {
+        let mut app = app_from(&[0x41, 0x20, 0x42]);
+        app.hex_view.selection.start = 0;
+        app.hex_view.selection.end = 2;
+        app.hex_view.selection_target = EditingTarget::Enc1;
+
+        let text = format_selection_for_target(&mut app);
+        assert_eq!(text, "A B");
     }
 }

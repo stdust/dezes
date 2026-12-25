@@ -132,6 +132,17 @@ impl App {
             return Ok(());
         };
 
+        // Never delete or overwrite a sidecar whose existing contents failed to load.
+        if self.database_load_failed {
+            if self.annotations_are_empty() {
+                return Ok(());
+            }
+            return Err(Box::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "refusing to overwrite unreadable database file",
+            )));
+        }
+
         // Nothing to keep: drop any sidecar rather than leaving a stale one.
         // Only remove the current sidecar and any beside-the-file legacy .dz6 file,
         // never wipe startup_dir files belonging to other files!
@@ -153,11 +164,28 @@ impl App {
             &self.hex_view.comments,
         )?;
 
-        // Written beside the file, with no fallback. The old code fell back to
-        // the startup directory when that failed, which silently scattered
-        // sidecars into unrelated folders and made "where did my comments go?"
-        // unanswerable. Failing loudly instead lets the caller report it.
-        fs::write(&target_db, &toml_string)?;
+        // Write atomically via a sibling temp file so a crash or disk-full error
+        // never leaves a truncated sidecar behind.
+        let tmp_name = format!(
+            ".{}.tmp",
+            target_db
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "dezes.dzdb".to_string())
+        );
+        let tmp_path = target_db
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(tmp_name);
+        fs::write(&tmp_path, &toml_string)?;
+        if let Err(rename_err) = fs::rename(&tmp_path, &target_db) {
+            if fs::copy(&tmp_path, &target_db).is_ok() {
+                let _ = fs::remove_file(&tmp_path);
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(Box::new(rename_err));
+            }
+        }
 
         Ok(())
     }
@@ -218,15 +246,21 @@ impl App {
 
         let data = match read_safe_db(&target_db) {
             Ok(data) => data,
-            Err(e) => {
-                // Older names and locations, in order. Load used to *prefer* the
-                // startup directory, so with a copy in both places every reload
-                // restored the stale one.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Older names and locations, in order. Only consulted when the
+                // current sidecar genuinely does not exist.
                 let mut found = None;
                 for legacy in self.legacy_database_paths() {
-                    if let Ok(data) = read_safe_db(&legacy) {
-                        found = Some(data);
-                        break;
+                    match read_safe_db(&legacy) {
+                        Ok(data) => {
+                            found = Some(data);
+                            break;
+                        }
+                        Err(le) if le.kind() == io::ErrorKind::NotFound => continue,
+                        Err(le) => {
+                            self.database_load_failed = true;
+                            return Err(Box::new(le));
+                        }
                     }
                 }
                 match found {
@@ -234,11 +268,24 @@ impl App {
                     None => return Err(Box::new(e)),
                 }
             }
+            Err(e) => {
+                self.database_load_failed = true;
+                return Err(Box::new(e));
+            }
         };
+
+        // Strip UTF-8 BOM if saved by an editor using UTF-8 WITH BOM.
+        let clean_data = data.strip_prefix('\u{FEFF}').unwrap_or(&data);
 
         // Only the four persisted fields are copied across, instead of
         // replacing the whole `HexView`.
-        let loaded: DatabaseFile = toml::from_str(&data)?;
+        let loaded: DatabaseFile = match toml::from_str(clean_data) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.database_load_failed = true;
+                return Err(Box::new(e));
+            }
+        };
         self.hex_view.blocks = loaded.blocks;
         self.hex_view.bookmarks = loaded.bookmarks;
         self.hex_view.comments = loaded.comments;
@@ -539,7 +586,7 @@ mod save_path_tests {
         assert!(!app.file_info.is_read_only, "scratch file must be writable");
 
         let original_len = app.file_info.buffer_len();
-        let _ = app.file_info.stage_extension(&vec![0xAAu8; 0x40]);
+        let _ = app.file_info.stage_extension(&[0xAAu8; 0x40]);
         assert_eq!(app.file_info.staged_extension.len(), 0x40);
 
         app.write_to_file().expect("first save");
@@ -571,7 +618,7 @@ mod save_path_tests {
         let mut app = App::new();
         app.config.database = false;
         app.load_file(&path, 0, false).expect("open");
-        let _ = app.file_info.stage_extension(&vec![0xAAu8; 0x40]);
+        let _ = app.file_info.stage_extension(&[0xAAu8; 0x40]);
         app.write_to_file().expect("save");
 
         assert_eq!(
@@ -750,11 +797,7 @@ mod save_path_tests {
         assert_eq!(backup_bytes[0x10], 0x11, "backup retains original byte");
 
         // Cleanup: remove read-only attribute so scratch can be deleted cleanly
-        if let Ok(meta) = std::fs::metadata(&old_backup) {
-            let mut p = meta.permissions();
-            p.set_readonly(false);
-            let _ = std::fs::set_permissions(&old_backup, p);
-        }
+        let _ = crate::util::make_writable(&old_backup);
     }
 
     #[test]
@@ -1106,5 +1149,32 @@ comment = "하이하이 40013e"
         assert_eq!(loaded.comments.len(), 2);
         assert_eq!(loaded.comments.get(&176).unwrap(), "하이하이");
         assert_eq!(loaded.comments.get(&296).unwrap(), "하이하이 40013e");
+    }
+
+    #[test]
+    fn corrupt_database_is_preserved_on_exit_and_bom_database_loads() {
+        let scratch = Scratch::new();
+        let path = scratch.file("bom_and_corrupt.bin");
+        let sidecar = scratch.dir.join("bom_and_corrupt.bin.dzdb");
+
+        // 1. UTF-8 WITH BOM database loads cleanly
+        let bom_toml = "\u{FEFF}[comments]\n16 = \"bom_note\"\n";
+        std::fs::write(&sidecar, bom_toml.as_bytes()).expect("write bom db");
+        let mut app = App::new();
+        app.config.database = true;
+        app.load_file(&path, 0, true).expect("open with bom db");
+        assert!(!app.database_load_failed);
+        assert_eq!(app.hex_view.comments.get(&16).map(String::as_str), Some("bom_note"));
+
+        // 2. Corrupt database is NOT deleted when persisting empty in-memory annotations
+        let bad_toml = "[[bookmarks]\nnot valid toml = ???";
+        std::fs::write(&sidecar, bad_toml).expect("write corrupt db");
+        let mut app2 = App::new();
+        app2.config.database = true;
+        app2.load_file(&path, 0, true).expect("open with corrupt db");
+        assert!(app2.database_load_failed);
+        let _ = app2.persist_annotations();
+        assert!(sidecar.is_file(), "corrupt sidecar must not be deleted on exit");
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), bad_toml);
     }
 }

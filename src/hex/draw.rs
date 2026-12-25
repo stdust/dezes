@@ -163,7 +163,7 @@ static HEX3_TABLE: [u8; 768] = build_hex3_table();
 
 /// Two-character hex representation of `b`, e.g. `"4D"`.
 #[inline]
-fn hex2(b: u8) -> &'static str {
+pub(crate) fn hex2(b: u8) -> &'static str {
     let i = b as usize * 3;
     // The table is ASCII by construction, so this never actually fails.
     std::str::from_utf8(&HEX3_TABLE[i..i + 2]).unwrap_or("??")
@@ -171,7 +171,7 @@ fn hex2(b: u8) -> &'static str {
 
 /// Hex representation of `b` followed by the column separator, e.g. `"4D "`.
 #[inline]
-fn hex3(b: u8) -> &'static str {
+pub(crate) fn hex3(b: u8) -> &'static str {
     let i = b as usize * 3;
     std::str::from_utf8(&HEX3_TABLE[i..i + 3]).unwrap_or("?? ")
 }
@@ -192,7 +192,7 @@ fn changed_byte_text(b: u8, with_separator: bool) -> String {
 /// stop as soon as a block starts past the offset instead of walking the whole
 /// list for every byte of every frame.
 #[inline]
-fn block_bg(blocks: &[crate::hex::blocks::ColoredBlock], offset: usize) -> Option<u32> {
+pub(crate) fn block_bg(blocks: &[crate::hex::blocks::ColoredBlock], offset: usize) -> Option<u32> {
     if blocks.is_empty() {
         return None;
     }
@@ -212,7 +212,7 @@ fn block_bg(blocks: &[crate::hex::blocks::ColoredBlock], offset: usize) -> Optio
 /// ends up the same colour. Computing that twice inline would let the two copies
 /// drift.
 fn cell_style(app: &App, offset: usize, byte: u8, selection_active: bool, main_style: Style) -> Style {
-    let in_selection = app.hex_view.selection.contains(offset);
+    let in_selection = selection_active && app.hex_view.selection.contains(offset);
 
     let mut style = if selection_active && in_selection {
         app.config.theme.highlight
@@ -242,10 +242,10 @@ fn cell_style(app: &App, offset: usize, byte: u8, selection_active: bool, main_s
         style = style.patch(comment_style);
         if let Some(bg) = block_bg(&app.hex_view.blocks, offset) {
             style = style.bg(Color::from_u32(bg));
-        } else if comment_style.bg == main_style.bg {
-            if let Some(bg) = current_bg {
-                style = style.bg(bg);
-            }
+        } else if comment_style.bg == main_style.bg
+            && let Some(bg) = current_bg
+        {
+            style = style.bg(bg);
         }
     }
 
@@ -426,9 +426,8 @@ pub fn draw_hex_contents(app: &mut App, frame: &mut Frame, area: Rect) {
         .style(app.config.theme.main);
 
     let main_bg = app.config.theme.main.bg.unwrap_or(Color::Reset);
-    let mid_sep_style = Style::default()
-        .fg(Color::Rgb(0x5A, 0x64, 0x73))
-        .bg(main_bg);
+    let sep_fg = app.config.theme.dimmed.fg.unwrap_or(Color::DarkGray);
+    let mid_sep_style = Style::default().fg(sep_fg).bg(main_bg);
     // `area.height - 1` underflows on a zero-height area; build the string by
     // repetition and trim the trailing newline instead.
     let mut v_sep_str = "│\n".repeat(area.height as usize);
@@ -529,7 +528,7 @@ pub fn draw_hex_ascii(app: &mut App, frame: &mut Frame, area: Rect, is_enc2: boo
     // `Vec<(String, usize)>` allocated one String per visible byte, per encoding
     // column, on every frame.
     let non_graphic = app.config.hex_mode_non_graphic_char;
-    let mut char_cells: Vec<(char, usize)> = vec![(non_graphic, 1usize); page_bytes_len];
+    let mut char_cells: Vec<(char, usize, usize)> = vec![(non_graphic, 1usize, 1usize); page_bytes_len];
 
     let mut idx = 0;
     while idx < page_bytes_len {
@@ -564,13 +563,13 @@ pub fn draw_hex_ascii(app: &mut App, frame: &mut Frame, area: Rect, is_enc2: boo
                                 + (low_unit as u32 - 0xDC00);
                             if let Some(c) = char::from_u32(code_point) {
                                 let (cell_char, char_width) = filter_safe_grid_char(c, non_graphic);
-                                char_cells[idx] = (cell_char, char_width);
+                                char_cells[idx] = (cell_char, char_width, 4);
                                 for j in 1..4 {
                                     if idx + j < row_limit {
                                         if j < char_width {
-                                            char_cells[idx + j] = ('\0', 0);
+                                            char_cells[idx + j] = ('\0', 0, 0);
                                         } else {
-                                            char_cells[idx + j] = (' ', 1);
+                                            char_cells[idx + j] = (' ', 1, 0);
                                         }
                                     }
                                 }
@@ -581,45 +580,43 @@ pub fn draw_hex_ascii(app: &mut App, frame: &mut Frame, area: Rect, is_enc2: boo
                     }
                     if !found {
                         // Lone high surrogate or invalid pair: only consume 2 bytes
-                        char_cells[idx] = (non_graphic, 1);
-                        char_cells[idx + 1] = (non_graphic, 1);
+                        char_cells[idx] = (non_graphic, 1, 1);
+                        char_cells[idx + 1] = (non_graphic, 1, 1);
                         idx += 2;
                     }
                 } else if !(0xDC00..=0xDFFF).contains(&code_unit) {
                     // Normal BMP character (not a surrogate)
-                    if let Some(c) = char::from_u32(code_unit as u32) {
+                    if code_unit == 0 {
+                        char_cells[idx] = (non_graphic, 1, 1);
+                        if idx + 1 < row_limit {
+                            char_cells[idx + 1] = (non_graphic, 1, 1);
+                        }
+                    } else if let Some(c) = char::from_u32(code_unit as u32) {
                         let (cell_char, char_width) = filter_safe_grid_char(c, non_graphic);
-                        char_cells[idx] = (cell_char, char_width);
+                        char_cells[idx] = (cell_char, char_width, 2);
                         if idx + 1 < row_limit {
                             if char_width > 1 {
-                                char_cells[idx + 1] = ('\0', 0);
+                                char_cells[idx + 1] = ('\0', 0, 0);
                             } else {
-                                char_cells[idx + 1] = (' ', 1);
+                                char_cells[idx + 1] = (' ', 1, 0);
                             }
                         }
-                        found = true;
-                    }
-
-                    if !found {
-                        // Control char or invalid: mark both bytes as non-graphic
-                        char_cells[idx] = (non_graphic, 1);
-                        char_cells[idx + 1] = (non_graphic, 1);
                     }
                     idx += 2;
                 } else {
                     // Lone low surrogate (U+DC00..U+DFFF): mark as non-graphic
-                    char_cells[idx] = (non_graphic, 1);
-                    char_cells[idx + 1] = (non_graphic, 1);
+                    char_cells[idx] = (non_graphic, 1, 1);
+                    char_cells[idx + 1] = (non_graphic, 1, 1);
                     idx += 2;
                 }
             } else {
                 // Lone trailing byte at end of row
-                char_cells[idx] = (non_graphic, 1);
+                char_cells[idx] = (non_graphic, 1, 1);
                 idx += 1;
             }
         } else {
             if page_bytes[idx] == 0x0A {
-                char_cells[idx] = ('◙', 1);
+                char_cells[idx] = ('◙', 1, 1);
                 idx += 1;
                 continue;
             }
@@ -637,13 +634,13 @@ pub fn draw_hex_ascii(app: &mut App, frame: &mut Frame, area: Rect, is_enc2: boo
                     let (cell_char, char_width) = filter_safe_grid_char(c, non_graphic);
 
                     if cell_char != non_graphic || len == 1 {
-                        char_cells[idx] = (cell_char, char_width);
+                        char_cells[idx] = (cell_char, char_width, len);
                         for j in 1..len {
                             if idx + j < row_limit {
                                 if j < char_width {
-                                    char_cells[idx + j] = ('\0', 0);
+                                    char_cells[idx + j] = ('\0', 0, 0);
                                 } else {
-                                    char_cells[idx + j] = (' ', 1);
+                                    char_cells[idx + j] = (' ', 1, 0);
                                 }
                             }
                         }
@@ -655,7 +652,7 @@ pub fn draw_hex_ascii(app: &mut App, frame: &mut Frame, area: Rect, is_enc2: boo
             }
 
             if !found {
-                char_cells[idx] = (non_graphic, 1);
+                char_cells[idx] = (non_graphic, 1, 1);
                 idx += 1;
             }
         }
@@ -669,27 +666,28 @@ pub fn draw_hex_ascii(app: &mut App, frame: &mut Frame, area: Rect, is_enc2: boo
         let mut spans: Vec<Span> = Vec::with_capacity(bytes_per_line);
         let mut col_idx = row_start;
         while col_idx < row_end {
-            let (cell_char, byte_len) = char_cells[col_idx];
+            let (cell_char, char_width, byte_len) = char_cells[col_idx];
 
-            if byte_len == 0 {
+            if char_width == 0 {
                 col_idx += 1;
                 continue;
             }
 
             let offset = page_start + col_idx;
             let local_col = col_idx - row_start;
+            let effective_len = if byte_len > 0 { byte_len } else { char_width };
 
             let is_cursor_on_char = app.hex_view.cursor.y == (row_start / bytes_per_line)
                 && app.hex_view.cursor.x >= local_col
-                && app.hex_view.cursor.x < local_col + byte_len;
+                && app.hex_view.cursor.x < local_col + effective_len;
 
             let mut span_style = char_style;
 
             let is_in_selection = (app.state == UIState::HexSelection || app.hex_view.selection.start != app.hex_view.selection.end)
-                && (0..byte_len).any(|k| app.hex_view.selection.contains(offset + k));
-            let is_changed = (0..byte_len).any(|k| app.hex_view.changed_bytes.contains_key(&(offset + k)));
-            let is_matched = (0..byte_len).any(|k| crate::hex::search::in_match(app, offset + k));
-            let is_commented = (0..byte_len).any(|k| app.hex_view.comments.contains_key(&(offset + k)));
+                && (0..effective_len).any(|k| app.hex_view.selection.contains(offset + k));
+            let is_changed = (0..effective_len).any(|k| app.hex_view.changed_bytes.contains_key(&(offset + k)));
+            let is_matched = (0..effective_len).any(|k| crate::hex::search::in_match(app, offset + k));
+            let is_commented = (0..effective_len).any(|k| app.hex_view.comments.contains_key(&(offset + k)));
 
             if is_cursor_on_char {
                 span_style = cell_hl_style;
@@ -712,10 +710,10 @@ pub fn draw_hex_ascii(app: &mut App, frame: &mut Frame, area: Rect, is_enc2: boo
 
             // If a wide char at the end of the row would cross the row_end boundary,
             // render a non_graphic dot instead so the row never exceeds `bytes_per_line`.
-            let (draw_char, step_len) = if col_idx + byte_len > row_end {
+            let (draw_char, step_len) = if col_idx + char_width > row_end {
                 (non_graphic, 1)
             } else {
-                (cell_char, byte_len)
+                (cell_char, char_width)
             };
 
             spans.push(Span::styled(draw_char.to_string(), span_style));
@@ -836,6 +834,20 @@ mod highlight_width_tests {
 
         assert_eq!(style_comment.fg, app.config.theme.comment.fg);
         assert_ne!(style_comment.fg, style_plain.fg);
+    }
+
+    #[test]
+    fn test_comment_background_in_gray_theme() {
+        let mut app = fixture_app();
+        app.config.theme = crate::themes::get_default_gray();
+        app.hex_view.comments.insert(0x05, "sample note".to_string());
+        app.hex_view.offset = 0x20;
+
+        let main_style = app.config.theme.main;
+        let style_comment = super::cell_style(&app, 0x05, 0x05, false, main_style);
+
+        assert_eq!(style_comment.bg, Some(ratatui::style::Color::Rgb(0x00, 0x7A, 0x7A)));
+        assert_eq!(style_comment.fg, Some(ratatui::style::Color::Rgb(0xFF, 0xFF, 0xFF)));
     }
 
     /// Renders a page whose byte `0x05` is Alt+H highlighted and returns the

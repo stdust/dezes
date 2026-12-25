@@ -116,7 +116,17 @@ impl StringRefDialog {
         let pattern = self.filter_input.value().trim();
         self.filtered_indices.clear();
 
-        let compiled_re = crate::hex::strings::build_safe_regex(pattern);
+        let compiled_re = if pattern.is_empty() {
+            None
+        } else {
+            crate::hex::strings::build_safe_regex(pattern).or_else(|| {
+                regex::RegexBuilder::new(&regex::escape(pattern))
+                    .case_insensitive(true)
+                    .size_limit(1 << 20)
+                    .build()
+                    .ok()
+            })
+        };
         let lower_pat = pattern.to_lowercase();
 
         for (idx, item) in self.items.iter().enumerate() {
@@ -176,20 +186,10 @@ impl StringRefDialog {
     }
 }
 
-fn fixed_centered_rect(width: u16, height: u16, r: Rect) -> Rect {
-    let width = width.min(r.width);
-    let height = height.min(r.height);
-
-    let x = r.x + (r.width.saturating_sub(width)) / 2;
-    let y = r.y + (r.height.saturating_sub(height)) / 2;
-
-    Rect::new(x, y, width, height)
-}
-
 pub fn draw_string_ref_dialog(app: &mut App, frame: &mut Frame, area: Rect) {
     let width = (area.width * 9 / 10).max(96).min(area.width);
     let height = (area.height * 9 / 10).max(22).min(area.height);
-    let popup_area = fixed_centered_rect(width, height, area);
+    let popup_area = crate::util::center_widget(width, height, area);
 
     // Clear background
     frame.render_widget(Clear, popup_area);
@@ -380,15 +380,48 @@ pub fn draw_string_ref_dialog(app: &mut App, frame: &mut Frame, area: Rect) {
     }
 }
 
+const MAX_EDIT_STRING_BYTES: usize = 512;
+const MAX_TRAILING_PADDING: usize = 64;
+
+fn read_raw_string_at(
+    app: &App,
+    offset: usize,
+    codec: &'static encoding_rs::Encoding,
+    is_utf16: bool,
+) -> Option<(String, usize)> {
+    let buf_len = app.file_info.buffer_len();
+    if offset >= buf_len {
+        return None;
+    }
+    let max_read = (buf_len - offset).min(MAX_EDIT_STRING_BYTES);
+    let mut temp = vec![0u8; max_read];
+    let n = app.read_effective_slice(offset, &mut temp);
+    let slice = &temp[..n];
+    let raw_len = if is_utf16 {
+        let mut len = 0;
+        for chunk in slice.chunks_exact(2) {
+            if chunk[0] == 0 && chunk[1] == 0 {
+                break;
+            }
+            len += 2;
+        }
+        len
+    } else {
+        slice.iter().position(|&b| b == 0).unwrap_or(slice.len())
+    };
+    let (decoded, _, _) = codec.decode(&slice[..raw_len]);
+    Some((decoded.into_owned(), raw_len))
+}
+
 fn measure_string_capacity(app: &App, offset: usize, is_utf16: bool) -> (usize, usize) {
     let buf_len = app.file_info.buffer_len();
     if offset >= buf_len {
         return (0, 0);
     }
-    let max_read = (buf_len - offset).min(1024);
+    let max_read = (buf_len - offset).min(MAX_EDIT_STRING_BYTES + MAX_TRAILING_PADDING + 2);
     let mut temp = vec![0u8; max_read];
-    app.read_effective_slice(offset, &mut temp);
-    let slice = &temp[..];
+    let n = app.read_effective_slice(offset, &mut temp);
+    let slice = &temp[..n];
     let term_size = if is_utf16 { 2 } else { 1 };
     if is_utf16 {
         let mut len = 0;
@@ -397,20 +430,18 @@ fn measure_string_capacity(app: &App, offset: usize, is_utf16: bool) -> (usize, 
                 break;
             }
             len += 2;
-            if len >= 512 {
+            if len >= MAX_EDIT_STRING_BYTES {
                 break;
             }
         }
         let mut total_len = len;
-        // Count contiguous trailing 00 padding bytes
-        while total_len + 1 < slice.len() && slice[total_len] == 0 && slice[total_len + 1] == 0 {
+        let max_total = (len + term_size + MAX_TRAILING_PADDING).min(slice.len());
+        // Count contiguous trailing 00 padding units conservatively
+        while total_len + 1 < max_total && slice[total_len] == 0 && slice[total_len + 1] == 0 {
             total_len += 2;
-            if total_len >= 1024 {
-                break;
-            }
         }
         let mut budget = total_len.saturating_sub(term_size);
-        budget -= budget % 2;
+        budget &= !1;
         (budget, total_len)
     } else {
         let mut len = 0;
@@ -419,17 +450,15 @@ fn measure_string_capacity(app: &App, offset: usize, is_utf16: bool) -> (usize, 
                 break;
             }
             len += 1;
-            if len >= 512 {
+            if len >= MAX_EDIT_STRING_BYTES {
                 break;
             }
         }
         let mut total_len = len;
-        // Count contiguous trailing 00 padding bytes
-        while total_len < slice.len() && slice[total_len] == 0 {
+        let max_total = (len + term_size + MAX_TRAILING_PADDING).min(slice.len());
+        // Count contiguous trailing 00 padding bytes conservatively
+        while total_len < max_total && slice[total_len] == 0 {
             total_len += 1;
-            if total_len >= 1024 {
-                break;
-            }
         }
         let budget = total_len.saturating_sub(term_size);
         (budget, total_len)
@@ -448,24 +477,39 @@ pub fn open_string_ref_edit(app: &mut App) {
     };
 
     let is_utf16 = item.encoding_kind == "UTF-16LE";
-    let raw_text = if is_utf16 && item.string_text.starts_with("L\"") && item.string_text.ends_with('"') {
-        item.string_text[2..item.string_text.len() - 1].to_string()
-    } else {
-        item.string_text.trim_matches('"').to_string()
+    let codec = match item.encoding_kind {
+        "CP949" => encoding_rs::EUC_KR,
+        "CP936" => encoding_rs::GBK,
+        "UTF-16LE" => encoding_rs::UTF_16LE,
+        _ => encoding_rs::UTF_8,
+    };
+
+    // Read raw untrimmed bytes directly from the file whenever available so
+    // editing never truncates strings longer than the preview or drops leading/
+    // trailing whitespace or quotes.
+    let (raw_text, raw_len) = match read_raw_string_at(app, item.string_offset, codec, is_utf16) {
+        Some((t, len)) => (t, len),
+        None => {
+            let fallback = if is_utf16 {
+                item.string_text
+                    .strip_prefix("L\"")
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(&item.string_text)
+                    .to_string()
+            } else {
+                item.string_text
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(&item.string_text)
+                    .to_string()
+            };
+            let len = crate::util::encode_text(&fallback, codec).len();
+            (fallback, len)
+        }
     };
 
     let (budget, total_capacity) = measure_string_capacity(app, item.string_offset, is_utf16);
     let (budget, total_capacity) = if total_capacity == 0 {
-        let raw_len = crate::util::encode_text(
-            &raw_text,
-            match item.encoding_kind {
-                "CP949" => encoding_rs::EUC_KR,
-                "CP936" => encoding_rs::GBK,
-                "UTF-16LE" => encoding_rs::UTF_16LE,
-                _ => encoding_rs::UTF_8,
-            },
-        )
-        .len();
         let term_size = if is_utf16 { 2 } else { 1 };
         (raw_len, raw_len + term_size)
     } else {
@@ -492,6 +536,7 @@ pub fn open_string_ref_edit(app: &mut App) {
         anchor: Some(0),
         error: None,
         return_state: Some(UIState::DialogStringRef),
+        orig_len: raw_len,
     };
 
     app.state = UIState::DialogStringEdit;
@@ -1243,33 +1288,38 @@ mod copy_tests {
     }
 
     #[test]
-    fn string_ref_edit_budget_includes_trailing_nulls_on_scy() {
-        let path = "C:\\Users\\Administrator\\Desktop\\pecmd\\dumped_SCY.exe";
-        if !std::path::Path::new(path).exists() {
-            return;
-        }
+    fn string_ref_edit_budget_includes_trailing_nulls_synthetic() {
+        let dir = std::env::temp_dir().join(format!("dezes_sref_budget_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("utf16_sample.bin");
+
+        // Encode a UTF-16LE string (42 bytes) followed by 6 trailing zero bytes (48 bytes total).
+        let text = "分辨率 %d×%d 颜色%d位 刷新率%d";
+        let mut bytes: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let raw_len = bytes.len();
+        bytes.extend_from_slice(&[0u8; 6]);
+        bytes.push(0xAA); // guard byte after padding
+        std::fs::write(&path, &bytes).expect("write temp utf16 file");
+
         let mut app = App::new();
         app.config.database = false;
-        if app.load_file(path, 0, false).is_err() {
-            return;
-        }
-        let items = crate::disasm::string_ref::scan_string_references(&app);
-        app.disasm_string_ref_dialog.items = items;
+        app.load_file(path.to_str().unwrap(), 0, false).expect("load");
+        let mut synth = item(0, 0x1000, 0x0, text);
+        synth.encoding_kind = "UTF-16LE";
+        synth.string_text = format!("L\"{}\"", text);
+        synth.full_text_str = format!("UTF-16LE {}", synth.string_text);
+        app.disasm_string_ref_dialog.items = vec![synth];
         app.disasm_string_ref_dialog.update_filter();
-
-        let pos = app.disasm_string_ref_dialog.filtered_indices.iter().position(|&idx| {
-            app.disasm_string_ref_dialog.items[idx].string_offset == 0x1206A8
-        });
-        assert!(pos.is_some(), "Expected string ref for 0x1206A8");
-        app.disasm_string_ref_dialog.selected_index = pos.unwrap();
+        app.disasm_string_ref_dialog.selected_index = 0;
 
         let key_f4 = KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE);
         let _ = dialog_string_ref_events(&mut app, &Event::Key(key_f4));
 
         assert!(app.state == UIState::DialogStringEdit);
-        assert_eq!(app.hex_view.string_edit.budget, 46);
-        assert_eq!(app.hex_view.string_edit.total_capacity, 48);
-        assert_eq!(app.hex_view.string_edit.input.value(), "分辨率 %d×%d 颜色%d位 刷新率%d");
+        assert_eq!(app.hex_view.string_edit.total_capacity, raw_len + 6);
+        assert_eq!(app.hex_view.string_edit.budget, raw_len + 4);
+        assert_eq!(app.hex_view.string_edit.input.value(), text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

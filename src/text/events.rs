@@ -11,17 +11,98 @@ fn row_bytes(app: &App) -> usize {
 
 /// Moves the window the text view decodes from by `rows` rows, forward when
 /// `forward` is set.
-fn scroll_window(app: &mut App, rows: usize, forward: bool) {
-    let step = row_bytes(app).saturating_mul(rows);
+pub fn scroll_window(app: &mut App, rows: usize, forward: bool) {
     let len = app.file_info.buffer_len();
+    if len == 0 {
+        return;
+    }
 
-    let new_start = if forward {
-        let screen = row_bytes(app).saturating_mul(app.text_view.area_height.max(1) as usize);
-        let last_start = len.saturating_sub(screen);
-        app.reader.page_start.saturating_add(step).min(last_start)
-    } else {
-        app.reader.page_start.saturating_sub(step)
-    };
+    let is_utf16_le = app.text_view.table == encoding_rs::UTF_16LE;
+    let is_utf16_be = app.text_view.table == encoding_rs::UTF_16BE;
+    let is_utf16 = is_utf16_le || is_utf16_be;
+
+    let new_start = app.with_effective_buffer(|buffer| {
+        let mut cur_start = app.reader.page_start.min(buffer.len());
+        if is_utf16 {
+            cur_start &= !1;
+        }
+        if forward {
+            let mut pos = cur_start;
+            let mut skipped = 0;
+            while skipped < rows && pos < buffer.len() {
+                if is_utf16 {
+                    let needle = if is_utf16_le { [0x0Au8, 0x00u8] } else { [0x00u8, 0x0Au8] };
+                    if let Some(unit_idx) = buffer[pos..]
+                        .chunks_exact(2)
+                        .position(|c| c[0] == needle[0] && c[1] == needle[1])
+                    {
+                        pos += (unit_idx + 1) * 2;
+                        skipped += 1;
+                    } else {
+                        break;
+                    }
+                } else if let Some(idx) = buffer[pos..].iter().position(|&b| b == b'\n') {
+                    pos += idx + 1;
+                    skipped += 1;
+                } else {
+                    break;
+                }
+            }
+            if skipped == rows {
+                pos
+            } else {
+                let mut step = row_bytes(app).saturating_mul(rows);
+                let mut screen = row_bytes(app).saturating_mul(app.text_view.area_height.max(1) as usize);
+                if is_utf16 {
+                    step = (step.max(2)) & !1;
+                    screen &= !1;
+                }
+                let last_start = buffer.len().saturating_sub(screen);
+                let mut next = cur_start.saturating_add(step).min(last_start);
+                if is_utf16 {
+                    next &= !1;
+                }
+                next
+            }
+        } else {
+            let mut pos = cur_start;
+            let mut skipped = 0;
+            while skipped < rows && pos > 0 {
+                if is_utf16 {
+                    let needle = if is_utf16_le { [0x0Au8, 0x00u8] } else { [0x00u8, 0x0Au8] };
+                    let search_end = pos.saturating_sub(2);
+                    if let Some(unit_idx) = buffer[..search_end]
+                        .chunks_exact(2)
+                        .rposition(|c| c[0] == needle[0] && c[1] == needle[1])
+                    {
+                        pos = (unit_idx + 1) * 2;
+                        skipped += 1;
+                    } else {
+                        pos = 0;
+                        break;
+                    }
+                } else {
+                    let search_end = pos.saturating_sub(1);
+                    if let Some(idx) = buffer[..search_end].iter().rposition(|&b| b == b'\n') {
+                        pos = idx + 1;
+                        skipped += 1;
+                    } else {
+                        pos = 0;
+                        break;
+                    }
+                }
+            }
+            if skipped > 0 {
+                pos
+            } else {
+                let mut step = row_bytes(app).saturating_mul(rows);
+                if is_utf16 {
+                    step = (step.max(2)) & !1;
+                }
+                cur_start.saturating_sub(step)
+            }
+        }
+    });
 
     if new_start == app.reader.page_start {
         crate::beep!();
@@ -131,8 +212,10 @@ pub fn text_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
         }
     };
 
+    let mut moved = false;
     match key.code {
         KeyCode::Up => {
+            moved = true;
             update_selection_before_move(app);
             if app.text_view.cursor.0 > 0 {
                 app.text_view.cursor.0 -= 1;
@@ -143,9 +226,13 @@ pub fn text_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
                 scroll_window(app, 1, false);
                 app.text_view.cursor.0 = 0;
                 app.text_view.scroll_offset.0 = 0;
+                let updated = crate::text::draw::get_visual_lines(app);
+                let len = line_char_count(&updated, 0);
+                app.text_view.cursor.1 = app.text_view.cursor.1.min(len);
             }
         }
         KeyCode::Down => {
+            moved = true;
             update_selection_before_move(app);
             let height = app.text_view.area_height.max(1) as usize;
             if app.text_view.cursor.0 + 1 < num_lines {
@@ -167,6 +254,7 @@ pub fn text_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             }
         }
         KeyCode::Left => {
+            moved = true;
             update_selection_before_move(app);
             if app.text_view.cursor.1 > 0 {
                 app.text_view.cursor.1 -= 1;
@@ -177,6 +265,7 @@ pub fn text_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             ensure_cursor_visible(app);
         }
         KeyCode::Right => {
+            moved = true;
             update_selection_before_move(app);
             let cur_len = line_char_count(&lines, app.text_view.cursor.0);
             if app.text_view.cursor.1 < cur_len {
@@ -188,6 +277,7 @@ pub fn text_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             ensure_cursor_visible(app);
         }
         KeyCode::Home => {
+            moved = true;
             update_selection_before_move(app);
             if ctrl {
                 app.reader.page_start = 0;
@@ -200,6 +290,7 @@ pub fn text_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             }
         }
         KeyCode::End => {
+            moved = true;
             update_selection_before_move(app);
             if ctrl {
                 let len = app.file_info.buffer_len();
@@ -221,24 +312,29 @@ pub fn text_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
             }
         }
         KeyCode::PageUp => {
+            moved = true;
             update_selection_before_move(app);
             let height = app.text_view.area_height.max(1) as usize;
-            if app.text_view.cursor.0 >= height {
+            let active_lines = if app.text_view.cursor.0 >= height {
                 app.text_view.cursor.0 -= height;
+                lines
             } else {
                 scroll_window(app, height, false);
                 app.text_view.cursor.0 = 0;
                 app.text_view.scroll_offset.0 = 0;
-            }
-            let len = line_char_count(&lines, app.text_view.cursor.0);
+                crate::text::draw::get_visual_lines(app)
+            };
+            let len = line_char_count(&active_lines, app.text_view.cursor.0);
             app.text_view.cursor.1 = app.text_view.cursor.1.min(len);
             ensure_cursor_visible(app);
         }
         KeyCode::PageDown => {
+            moved = true;
             update_selection_before_move(app);
             let height = app.text_view.area_height.max(1) as usize;
-            if app.text_view.cursor.0 + height < num_lines {
+            let active_lines = if app.text_view.cursor.0 + height < num_lines {
                 app.text_view.cursor.0 += height;
+                lines
             } else {
                 let start_before = app.reader.page_start;
                 scroll_window(app, height, true);
@@ -247,14 +343,18 @@ pub fn text_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
                     let new_len = updated_lines.len();
                     app.text_view.cursor.0 = new_len.saturating_sub(1);
                     app.text_view.scroll_offset.0 = new_len.saturating_sub(height) as u16;
+                    updated_lines
+                } else {
+                    lines
                 }
-            }
-            let len = line_char_count(&lines, app.text_view.cursor.0);
+            };
+            let len = line_char_count(&active_lines, app.text_view.cursor.0);
             app.text_view.cursor.1 = app.text_view.cursor.1.min(len);
             ensure_cursor_visible(app);
         }
         // Ctrl+A: Select All
         KeyCode::Char('a') | KeyCode::Char('A') if ctrl => {
+            moved = true;
             app.text_view.selection_anchor = Some((0, 0));
             let last_idx = num_lines.saturating_sub(1);
             let last_len = line_char_count(&lines, last_idx);
@@ -281,16 +381,108 @@ pub fn text_mode_events(app: &mut App, key: KeyEvent) -> Result<bool> {
         _ => {}
     }
 
-    let len = app.file_info.buffer_len();
-    if len > 0 {
-        let width = app.text_view.area_width.max(1) as usize;
-        let cur_row = app.text_view.cursor.0;
-        let cur_col = app.text_view.cursor.1;
-        let byte_ofs = app.reader.page_start.saturating_add(cur_row.saturating_mul(width)).saturating_add(cur_col);
-        app.hex_view.offset = byte_ofs.min(len.saturating_sub(1));
+    if moved {
+        let len = app.file_info.buffer_len();
+        if len > 0 {
+            let byte_ofs = calculate_text_cursor_byte_offset(app);
+            app.hex_view.offset = byte_ofs.min(len.saturating_sub(1));
+        }
     }
 
     Ok(false)
+}
+
+pub fn calculate_text_cursor_byte_offset(app: &App) -> usize {
+    let len = app.file_info.buffer_len();
+    if len == 0 {
+        return 0;
+    }
+    let start = app.reader.page_start.min(len);
+    let width = app.text_view.area_width.max(1) as usize;
+    let height = app.text_view.area_height.max(1) as usize;
+    let limit = (height.saturating_mul(width).saturating_mul(4)).min(len - start);
+    let mut win = vec![0u8; limit];
+    let n = app.read_effective_slice(start, &mut win);
+    let (text, _) = app.text_view.table.decode_without_bom_handling(&win[..n]);
+
+    let target_row = app.text_view.cursor.0;
+    let target_col = app.text_view.cursor.1;
+
+    use unicode_width::UnicodeWidthChar;
+    let mut visual_row = 0;
+    let mut byte_offset_in_slice = 0;
+    let mut matched_offset = None;
+
+    for raw_line in text.split('\n') {
+        let has_cr = raw_line.ends_with('\r');
+        let content = if has_cr { &raw_line[..raw_line.len() - 1] } else { raw_line };
+
+        let mut col_in_visual_line = 0;
+        let mut cur_w = 0;
+
+        if content.is_empty() {
+            if visual_row == target_row {
+                matched_offset = Some(byte_offset_in_slice);
+                break;
+            }
+            visual_row += 1;
+        } else {
+            for ch in content.chars() {
+                let ch_w = ch.width().unwrap_or(1);
+                if cur_w + ch_w > width && cur_w > 0 {
+                    if visual_row == target_row {
+                        matched_offset = Some(byte_offset_in_slice);
+                        break;
+                    }
+                    visual_row += 1;
+                    cur_w = 0;
+                    col_in_visual_line = 0;
+                }
+
+                if visual_row == target_row && col_in_visual_line == target_col {
+                    matched_offset = Some(byte_offset_in_slice);
+                    break;
+                }
+
+                let char_bytes = if app.text_view.table == encoding_rs::UTF_8 {
+                    ch.len_utf8()
+                } else if app.text_view.table == encoding_rs::UTF_16LE || app.text_view.table == encoding_rs::UTF_16BE {
+                    ch.len_utf16() * 2
+                } else if app.text_view.table.is_single_byte() || ch.is_ascii() {
+                    1
+                } else {
+                    2
+                };
+
+                byte_offset_in_slice += char_bytes;
+                cur_w += ch_w;
+                col_in_visual_line += 1;
+            }
+
+            if matched_offset.is_some() {
+                break;
+            }
+
+            if visual_row == target_row {
+                matched_offset = Some(byte_offset_in_slice);
+                break;
+            }
+            visual_row += 1;
+        }
+
+        let unit_size = if app.text_view.table == encoding_rs::UTF_16LE
+            || app.text_view.table == encoding_rs::UTF_16BE
+        {
+            2
+        } else {
+            1
+        };
+        let newline_bytes = (if has_cr { 2 } else { 1 }) * unit_size;
+        byte_offset_in_slice += newline_bytes;
+    }
+
+    let rel_ofs = matched_offset.unwrap_or(byte_offset_in_slice);
+    (start + rel_ofs).min(len.saturating_sub(1))
 }
 
 #[cfg(test)]
@@ -554,5 +746,39 @@ mod scroll_tests {
         let _ = text_mode_events(&mut app, ctrl_c);
         let log2 = app.logs.last().cloned().unwrap_or_default();
         assert!(log2.contains("1 line"), "log should report 1 line: {}", log2);
+    }
+
+    #[test]
+    fn text_cursor_byte_offset_tracks_variable_lines() {
+        let dir = std::env::temp_dir().join("dezes_text_scroll");
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join(format!("t_ofs_{}_{}.txt", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let text = "Line1\nLine22\nLine333\n";
+        std::fs::write(&path, text.as_bytes()).expect("write fixture");
+        let mut app = App::new();
+        app.config.database = false;
+        app.load_file(path.to_str().expect("path"), 0, true).expect("open");
+        app.editor_view = AppView::Text;
+        render(&mut app);
+
+        // Line 0: "Line1\n" (6 bytes: 0..5, \n at 5)
+        // Cursor at (0, 0) -> offset 0
+        assert_eq!(app.hex_view.offset, 0);
+
+        // Press Down -> Cursor at (1, 0), should be offset 6 ("Line22\n")
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.text_view.cursor, (1, 0));
+        assert_eq!(app.hex_view.offset, 6);
+
+        // Press Right 2 times -> Cursor at (1, 2), should be offset 8
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.text_view.cursor, (1, 2));
+        assert_eq!(app.hex_view.offset, 8);
+
+        // Press Down -> Cursor at (2, 2), should be offset 6 + 7 + 2 = 15
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.text_view.cursor, (2, 2));
+        assert_eq!(app.hex_view.offset, 15);
     }
 }
